@@ -35,11 +35,22 @@
 - L3：在受保护环境批准后触发 `Approved Mutation Flow`，输入 `RUN_MUTATION_FLOW`。
 - 两条任务均走 `runner.cli run --manifest`，上传 `reports/ci/<run_id>`。
 - Result 元数据保存 `git_sha`、`ci_job_id`、`ci_job_url` 和 `runner_host`；TestPilot 详情页会展示这些执行来源。
+- 在 Gitea 仓库变量中配置 `TESTPILOT_SOURCE`（TestPilot 工作区）、`TESTPILOT_DB_PATH`（平台数据库）和 `TESTPILOT_PYTHON`（TestPilot 虚拟环境 Python）。
+- 工作流结束后调用 `scripts/archive_to_testpilot.ps1`；脚本使用 `runner-run-import` 按 Manifest `run_id` 幂等归档。变量未配置时保留 CI 产物并明确提示跳过，不会误报已回传。
 
 ## 5. 验收记录模板
 
 每次正式验收记录：日期、审批人、环境、被测服务 SHA、测试资产 SHA、Runner 版本、平台任务号、run_id、CI Job URL、套件、结果、耗时、产物目录、清理结论和遗留问题。
 
-## 6. 尚需外部环境完成
+## 6. 本机受控失败验收记录
 
-代码就绪不等于正式验收完成。以下项目必须在真实 Gitea/本机服务环境执行并留存制品：L2 首次通过、受控失败回传、L3 Flow 通过及清理确认、CI 通过 TestPilot CLI/API 自动归档。HTTPS、令牌轮换、受保护 Tag 和 Release 按发布维护窗口实施。
+- 日期：2026-09-18。
+- 平台任务：`#14`。
+- run_id：`acceptance-failure-summary-20260918-103641`。
+- 行为：先执行现有只读 GET，再主动触发断言失败。
+- 结果：`failed`；平台保存准确顶层摘要、完整 pytest 用例错误及 `result.json`、`junit.xml`、`report.html`、`runner.log`。
+- 幂等性：同一 Manifest/Result 重复回传返回 `already_imported`，不新建重复任务。
+
+## 7. 尚需外部环境完成
+
+本机平台的受控失败与幂等回传已经验收。以下项目仍必须在真实 Gitea 环境执行并留存制品：L2 首次通过、L3 Flow 通过及清理确认，以及工作流使用仓库变量自动回传 TestPilot。HTTPS、令牌轮换、受保护 Tag 和 Release 按发布维护窗口实施。

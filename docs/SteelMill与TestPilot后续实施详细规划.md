@@ -1,8 +1,8 @@
 # SteelMill 与 TestPilot 后续实施详细规划
 
-> 版本：2026-09-17（按当前代码与本机证据复核）
+> 版本：2026-09-18（按当前代码与本机证据复核）
 >
-> 当前基线：阶段 A/B 的本地代码闭环已完成；L2/L3 工作流与回传元数据已就绪，但仍需真实 Gitea 审批验收；阶段 D/E 与最终发布收口未完成。
+> 当前基线：阶段 A/B 与 CI→TestPilot 本地回传闭环已完成；L2/L3 工作流已接入幂等回传，但仍需真实 Gitea 审批验收；阶段 D/E 与最终发布收口未完成。
 >
 > 执行原则：测试资产保留在 `test/steelmill-api-automation` 分支；不向 `main` 合入该测试目录；所有真实写入仅允许作用于获批准的本机测试环境 `127.0.0.1`。
 
@@ -19,7 +19,7 @@
 | Docker | 完成核心验证 | `steelmill-runner:0.1.0`、Docker 只读 Smoke、挂载产物 |
 | Gitea 本地质量门禁 | 完成 | Windows Runner 在线；Ruff、mypy、pytest/coverage、collect-only、证据上传已通过 |
 | 审批式 Smoke / Mutation | 已部署、未验收 | 工作流、脚本、密钥配置存在；不默认触发 |
-| TestPilot 平台接入 | 已实现大部分 | Runner 登记、Manifest 入队、结果归档、任务/产物查看、一键执行；已支持从 `config/test_suites.yaml` 动态加载模块与受控套件 |
+| TestPilot 平台接入 | 本地闭环完成 | Runner 登记、Manifest 入队、幂等结果导入、任务/产物/失败详情查看、一键执行；已支持从 `config/test_suites.yaml` 动态加载模块与受控套件 |
 | HTTPS、正式 Release | 后置 | 不影响当前测试闭环 |
 
 ### 阶段 A 已补齐：动态测试资产目录（2026-09-14）
@@ -29,13 +29,13 @@
 - SteelMill 测试目录现已登记只读 Smoke、离线 Unit 与完整 Flow 三个套件；完整 Flow 使用专用本机 Manifest，并受 mutation、环回地址与人工授权三重约束；
 - 新增动态目录单元测试；目录加载、Runner 任务与结果定向回归共 13 项通过。
 
-## 2026-09-17 实施对齐记录
+## 2026-09-18 实施对齐记录
 
 | 规划项 | 当前判定 | 本次落地/证据 |
 |---|---|---|
-| A 稳定运行 | 代码与本地门禁完成，周期性退出条件待时间验证 | SteelMill unit：17 passed；Ruff：通过；运行态/发布目录与测试资产分离提交 |
-| B 平台端到端 | 本地代码闭环完成，正式人工验收待执行 | TestPilot：70 passed；正常 Flow 已有平台任务证据；补齐环回写入限制、初始化失败四件套、错误与 CI 元数据显示、受控失败探针和操作手册 |
-| C L2/L3 CI | 实现完成，真实 Gitea Job 未验收 | 两条审批工作流统一走 Runner Manifest；Result 携带 Git SHA、Job ID/URL、执行节点；仍需真实 Secret、审批和制品留档 |
+| A 稳定运行 | 代码与本地门禁完成，周期性退出条件待时间验证 | SteelMill unit：18 passed；Ruff：通过；运行态/发布目录与测试资产保持隔离 |
+| B 平台端到端 | 本机通过/失败闭环已验收 | TestPilot：71 passed；正常 Flow 已有平台证据；平台任务 #14 验证只读 GET 后受控失败、准确失败摘要、完整 pytest 详情和四件套产物 |
+| C L2/L3 CI | 本地实现完成，真实 Gitea Job 未验收 | 两条审批工作流统一走 Runner Manifest，并在结束后调用幂等 `runner-run-import`；Result 携带 Git SHA、Job ID/URL、执行节点；仍需配置三个仓库变量并执行真实审批 Job |
 | D 发布候选门禁 | 未开始 | 需要先获得 L2/L3 稳定运行证据 |
 | E 公共 Testkit/第二项目 | 未开始 | 需满足“稳定一个迭代周期”的启动前提 |
 | HTTPS/Token/Tag/Release | 后置、未完成 | 需要维护窗口和外部系统权限 |
@@ -218,10 +218,13 @@ git push
 在 L2/L3 稳定后实施：
 
 1. CI 生成包含 Git SHA、Runner 版本、环境、Job URL 的 `result.json`；
-2. CI 通过 TestPilot 受控 CLI/API 归档结果；
-3. TestPilot 保存 CI Job URL、制品路径、失败分类；
-4. 失败时仅通知指定人员，不自动重试 mutation；
-5. 对只读 flaky 测试记录重试次数和首次失败，不用“重试成功”掩盖问题。
+2. CI 通过 TestPilot 受控 CLI `runner-run-import` 归档结果，以 Manifest `run_id` 幂等去重；
+3. TestPilot 保存 CI Job URL、制品路径、失败分类、顶层失败摘要和完整用例错误；
+4. 两条审批工作流已调用 `scripts/archive_to_testpilot.ps1`；仓库需配置 `TESTPILOT_SOURCE`、`TESTPILOT_DB_PATH`、`TESTPILOT_PYTHON`；
+5. 失败时仅通知指定人员，不自动重试 mutation；
+6. 对只读 flaky 测试记录重试次数和首次失败，不用“重试成功”掩盖问题。
+
+本地验收证据（2026-09-18）：平台任务 `#14` / `acceptance-failure-summary-20260918-103641` 完成只读 GET 后受控失败，状态为 `failed`，失败摘要与用例完整错误均已归档；重复回调不创建重复任务。真实 Gitea Job 仍待仓库变量、Secret 与审批环境就绪后执行。
 
 ---
 

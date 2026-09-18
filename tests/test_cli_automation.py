@@ -124,3 +124,47 @@ def test_cli_registers_queues_and_archives_external_runner(tmp_path, capsys):
     assert main(["--db", str(db_path), "runner-run-complete", "--run-id", str(runner_run_id), "--result", str(result_path)]) == 0
     assert main(["--db", str(db_path), "runner-run-list", "--project", str(project_id)]) == 0
     assert '"status": "passed"' in capsys.readouterr().out
+
+
+def test_cli_imports_external_runner_result_idempotently(tmp_path, capsys):
+    db_path = tmp_path / "runner-import.db"
+    assert main(["--db", str(db_path), "project-create", "--name", "SteelMill"]) == 0
+    project_id = Database(db_path).list_projects()[0]["id"]
+    assert main([
+        "--db", str(db_path), "environment-set", "--project", str(project_id), "--name", "staging",
+        "--base-url", "https://staging.example.test",
+    ]) == 0
+    assert main([
+        "--db", str(db_path), "runner-register", "--project", str(project_id), "--project-key", "steelmill",
+        "--name", "steelmill-runner", "--version", "0.1.0",
+    ]) == 0
+    manifest = {
+        "schema_version": "1.0", "run_id": "steelmill_ci_001", "project_id": "steelmill",
+        "runner": {"name": "steelmill-runner", "version": "0.1.0"}, "environment_id": "staging",
+        "selection": {"paths": ["tests"], "markers": ["unit"], "case_ids": []},
+        "policy": {"allow_mutation": False, "timeout_seconds": 60, "parallel_workers": 1, "retry_policy": "none"},
+        "artifacts_dir": "artifacts/steelmill_ci_001",
+    }
+    result = {
+        "schema_version": "1.0", "run_id": "steelmill_ci_001", "status": "failed",
+        "summary": {"total": 1, "passed": 0, "failed": 1, "error": 0, "skipped": 0},
+        "cases": [{"id": "acceptance.probe", "status": "failed"}],
+        "artifacts": {"root": "artifacts/steelmill_ci_001", "html": "report.html"},
+        "error": "受控失败",
+    }
+    manifest_path = tmp_path / "manifest.json"
+    result_path = tmp_path / "result.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    result_path.write_text(json.dumps(result), encoding="utf-8")
+
+    command = [
+        "--db", str(db_path), "runner-run-import", "--manifest", str(manifest_path), "--result", str(result_path),
+    ]
+    assert main(command) == 0
+    assert main(command) == 0
+    runs = Database(db_path).list_runner_runs(project_id)
+    assert len(runs) == 1
+    assert runs[0]["status"] == "failed"
+    output = capsys.readouterr().out
+    assert '"action": "imported"' in output
+    assert '"action": "already_imported"' in output

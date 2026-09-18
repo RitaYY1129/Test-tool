@@ -146,3 +146,37 @@ def complete_external_run(db: Database, run_id: int, result_payload: dict) -> No
     if result.run_id != expected_run_id:
         raise ContractError(f"Result run_id 与入队 Manifest 不一致：{result.run_id} != {expected_run_id}")
     db.finish_runner_run(run_id, result.to_dict())
+
+
+def import_external_run(db: Database, manifest_payload: dict, result_payload: dict) -> tuple[int, str]:
+    """Import a finished CI run once, using the Manifest run_id as its idempotency key."""
+    manifest = RunManifest.from_dict(manifest_payload)
+    result = RunResult.from_dict(result_payload)
+    if result.run_id != manifest.run_id:
+        raise ContractError(f"Result run_id 与 Manifest 不一致：{result.run_id} != {manifest.run_id}")
+    if result.status in {"queued", "running"}:
+        raise ContractError("CI 回传只能导入已结束的 Result")
+
+    adapter = db.get_project_adapter_by_key(manifest.project_id)
+    if adapter is None:
+        raise ContractError(f"未注册项目 Adapter：{manifest.project_id}")
+    expected_manifest = json.loads(json.dumps(manifest.to_dict(), ensure_ascii=False))
+    existing = next(
+        (item for item in db.list_runner_runs(int(adapter["project_id"])) if item["run_key"] == manifest.run_id),
+        None,
+    )
+    if existing is None:
+        runner_run_id = queue_external_run(db, expected_manifest)
+        complete_external_run(db, runner_run_id, result.to_dict())
+        return runner_run_id, "imported"
+
+    if existing["manifest"] != expected_manifest:
+        raise ContractError(f"run_id 已存在，但 Manifest 内容不一致：{manifest.run_id}")
+    if existing["status"] in {"queued", "running"}:
+        complete_external_run(db, int(existing["id"]), result.to_dict())
+        return int(existing["id"]), "completed"
+
+    stored_result = RunResult.from_dict(existing["result"])
+    if stored_result.to_dict() != result.to_dict():
+        raise ContractError(f"run_id 已归档，但 Result 内容不一致：{manifest.run_id}")
+    return int(existing["id"]), "already_imported"

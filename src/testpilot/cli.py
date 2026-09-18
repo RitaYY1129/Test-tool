@@ -10,7 +10,7 @@ from testpilot.common.security import SecretStore
 from testpilot.cases.exchange import export_cases, import_cases
 from testpilot.cases.generator import generate_cases
 from testpilot.engines.batch_runner import run_cases
-from testpilot.engines.external_runner import complete_external_run, queue_external_run
+from testpilot.engines.external_runner import complete_external_run, import_external_run, queue_external_run
 from testpilot.notifications import notify
 from testpilot.parsers.completeness_checker import check_completeness
 from testpilot.parsers.openapi_parser import OpenApiParser
@@ -105,6 +105,9 @@ def main(argv: list[str] | None = None) -> int:
     runner_complete = sub.add_parser("runner-run-complete", help="归档外部 Runner result.json")
     runner_complete.add_argument("--run-id", type=int, required=True, help="平台运行记录 ID")
     runner_complete.add_argument("--result", required=True)
+    runner_import = sub.add_parser("runner-run-import", help="幂等导入 CI Runner Manifest 与 result.json")
+    runner_import.add_argument("--manifest", required=True)
+    runner_import.add_argument("--result", required=True)
     runner_list = sub.add_parser("runner-run-list", help="列出外部 Runner 运行记录")
     runner_list.add_argument("--project", type=int, required=True)
     trend = sub.add_parser("trend", help="输出最近执行趋势 JSON")
@@ -219,6 +222,15 @@ def main(argv: list[str] | None = None) -> int:
         result = json.loads(Path(args.result).read_text(encoding="utf-8"))
         complete_external_run(db, args.run_id, result)
         print(json.dumps({"runner_run_id": args.run_id, "status": result["status"]}, ensure_ascii=False))
+        return 0
+    if args.command == "runner-run-import":
+        manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
+        result = json.loads(Path(args.result).read_text(encoding="utf-8"))
+        runner_run_id, action = import_external_run(db, manifest, result)
+        print(json.dumps({
+            "runner_run_id": runner_run_id, "run_id": result["run_id"],
+            "status": result["status"], "action": action,
+        }, ensure_ascii=False))
         return 0
     if args.command == "runner-run-list":
         print(json.dumps(db.list_runner_runs(args.project), ensure_ascii=False, indent=2))
