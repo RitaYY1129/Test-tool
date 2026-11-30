@@ -1,0 +1,17 @@
+testpilot-regression:
+  image: python:3.13-slim
+  stage: test
+  script:
+    - python -m pip install .
+    - |
+      if [ -n "${TESTPILOT_SUITE_ID:-}" ]; then
+        python -m pip install '.[ui]'
+        python -m playwright install --with-deps chromium
+      fi
+    - sh examples/ci/run-regression.sh
+  artifacts:
+    when: always
+    paths:
+      - artifacts/report.html
+    reports:
+      junit: artifacts/junit.xml

@@ -1,0 +1,26 @@
+pipeline {
+    agent any
+    stages {
+        stage('TestPilot regression') {
+            steps {
+                sh '''
+                    set -eu
+                    python3 -m venv .ci-venv
+                    . .ci-venv/bin/activate
+                    python -m pip install .
+                    if [ -n "${TESTPILOT_SUITE_ID:-}" ]; then
+                        python -m pip install '.[ui]'
+                        python -m playwright install chromium
+                    fi
+                    sh examples/ci/run-regression.sh
+                '''
+            }
+        }
+    }
+    post {
+        always {
+            junit allowEmptyResults: true, testResults: 'artifacts/junit.xml'
+            archiveArtifacts artifacts: 'artifacts/report.html', allowEmptyArchive: true
+        }
+    }
+}
