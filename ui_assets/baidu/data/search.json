@@ -1,0 +1,11 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "data_id": "BAIDU-SEARCH-001",
+      "keyword": "测试自动化",
+      "result_contains": "自动化测试(软件测试的自动化) - 百度百科",
+      "expected_host": "baike.baidu.com"
+    }
+  ]
+}
