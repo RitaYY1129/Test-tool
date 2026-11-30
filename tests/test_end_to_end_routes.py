@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import subprocess
+import sys
 import threading
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from testpilot.cases.generator import generate_cases
@@ -128,3 +131,75 @@ def test_route_a_full_source_workflow_database_and_report(tmp_path):
     assert len(results) == 4  # fixture preparation + three confirmed workflow steps
     assert db.list_workflow_reports(project_id)[0]["workflow_run_id"] == run_id
     assert report_html.exists() and report_json.exists()
+
+
+def test_saved_workflow_correlates_spans_from_a_separate_http_service(tmp_path, monkeypatch):
+    import httpx
+    from testpilot.engines.workflow_execution import execute_saved_workflow
+    from testpilot.web import Handler, Workspace
+
+    token = "isolated-trace-fixture-credential-0001"
+    monkeypatch.setenv("TESTPILOT_TRACE_TOKEN", token)
+    db = Database(tmp_path / "trace.db")
+    project = db.create_project("Trace fixture")
+    other_project = db.create_project("Other project")
+    workflow = db.save_workflow(project, "Trace workflow", {
+        "capture_external_trace": True, "review_status": "confirmed",
+        "steps": [{"kind": "http", "name": "Read fixture", "request": {"method": "GET", "path": "/read"}}],
+    })
+    workspace = Workspace(db)
+    child_source = '''
+import json, os, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.request import Request, urlopen
+
+class Target(BaseHTTPRequestHandler):
+    def do_GET(self):
+        version, trace, parent, flags = self.headers['traceparent'].split('-')
+        assert version == '00' and flags == '01'
+        now = time.time_ns()
+        span = {'traceId': trace.upper(), 'spanId': 'abcdef0123456789', 'parentSpanId': parent,
+                'name': 'read fixture', 'startTimeUnixNano': str(now), 'endTimeUnixNano': str(now + 1000000),
+                'attributes': [{'key': 'unrelated', 'value': {'stringValue': 'do-not-store'}}], 'status': {'code': 1}}
+        data = {'resourceSpans': [{'resource': {'attributes': [{'key': 'service.name', 'value': {'stringValue': 'fixture-service'}}]},
+                                    'scopeSpans': [{'spans': [span, span]}]}]}
+        request = Request(sys.argv[1], data=json.dumps(data).encode(), headers={
+            'Content-Type': 'application/json', 'Authorization': 'Bearer ' + os.environ['TESTPILOT_TRACE_TOKEN']})
+        with urlopen(request, timeout=5) as response:
+            assert json.load(response) == {}
+        self.send_response(200)
+        self.end_headers()
+
+with ThreadingHTTPServer(('127.0.0.1', 0), Target) as server:
+    print(server.server_port, flush=True)
+    server.serve_forever()
+'''
+    with ThreadingHTTPServer(("127.0.0.1", 0), partial(Handler, workspace=workspace, assets=tmp_path)) as receiver:
+        worker = threading.Thread(target=receiver.serve_forever, daemon=True)
+        worker.start()
+        url = f"http://127.0.0.1:{receiver.server_port}"
+        try:
+            with subprocess.Popen([sys.executable, "-c", child_source, url + "/v1/traces"],
+                                  stdout=subprocess.PIPE, text=True, encoding="utf-8") as child:
+                try:
+                    port = int(child.stdout.readline())
+                    run = execute_saved_workflow(db, project, workflow, "local", {
+                        "base_url": f"http://127.0.0.1:{port}", "headers": {}, "variables": {},
+                    }, authorized=True)
+                finally:
+                    child.terminate()
+                    child.wait(10)
+            assert run["summary"]["status"] == "passed"
+            with httpx.Client(trust_env=False) as browser:
+                trace = browser.get(f"{url}/api/projects/{project}/workflow-traces/{run['trace_record']}").raise_for_status().json()
+                missing = browser.get(f"{url}/api/projects/{other_project}/workflow-traces/{run['trace_record']}")
+                assert missing.status_code == 404
+                assert browser.post(url + "/v1/traces", json={}).status_code == 401
+            external, = [item for item in trace["events"] if item["kind"] == "otlp.span"]
+            client, = [item for item in trace["events"] if item["kind"] == "http.client"]
+            assert external["data"]["parent_span_id"] == client["data"]["span_id"]
+            assert external["source"] == "fixture-service" and external["data"]["duration_ms"] == 1
+            assert "do-not-store" not in json.dumps(trace)
+        finally:
+            receiver.shutdown()
+            worker.join(5)

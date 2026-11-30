@@ -5,8 +5,24 @@ from testpilot.parsers.completeness_checker import check_completeness
 from testpilot.parsers.openapi_parser import OpenApiParser
 
 
-def test_parse_openapi_example():
-    document = OpenApiParser().parse_file(Path("examples/openapi/petstore.json"))
+def test_parse_openapi_example(tmp_path):
+    source = tmp_path / "api.json"
+    specification = {
+        "openapi": "3.0.3", "info": {"title": "TestPilot 示例 API", "version": "1.0.0"},
+        "servers": [{"url": "https://example.test/api"}],
+        "paths": {
+            "/pets/{petId}": {
+                "get": {
+                    "tags": ["宠物"],
+                    "parameters": [{"name": "petId", "in": "path", "required": True,
+                                    "schema": {"type": "integer"}, "example": 1}],
+                    "responses": {"200": {"description": "成功"}},
+                },
+            },
+        },
+    }
+    source.write_text(json.dumps(specification, ensure_ascii=False), encoding="utf-8")
+    document = OpenApiParser().parse_file(source)
     assert document.title == "TestPilot 示例 API"
     assert document.base_urls == ["https://example.test/api"]
     assert len(document.endpoints) == 1

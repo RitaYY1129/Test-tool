@@ -1,6 +1,20 @@
 from testpilot.storage.database import Database
 
 
+def test_generated_case_deduplication_respects_project_and_request(tmp_path):
+    db = Database(tmp_path / "generated.db")
+    project = db.create_project("生成用例")
+    other_project = db.create_project("另一项目")
+    case = {"id": "TC-001", "name": "搜索", "review_status": "draft",
+            "request": {"method": "GET", "path": "/search", "query": {"q": "A"}}}
+    assert len(db.save_test_cases(project, [case, case], skip_existing=True)) == 1
+    assert not db.save_test_cases(project, [{**case, "id": "TC-002"}], skip_existing=True)
+    assert len(db.save_test_cases(other_project, [case], skip_existing=True)) == 1
+    variant = {**case, "request": {**case["request"], "query": {"q": "B"}}}
+    assert len(db.save_test_cases(project, [variant], skip_existing=True)) == 1
+    assert len(db.save_test_cases(project, [case])) == 1
+
+
 def test_project_lifecycle(tmp_path):
     db = Database(tmp_path / "test.db")
     project_id = db.create_project("示例项目")
@@ -65,3 +79,34 @@ def test_route_a_schema_and_source_analysis_are_persisted(tmp_path):
     Database(tmp_path / "test.db")
     with db.connect() as connection:
             assert connection.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0] == 11
+
+def test_run_metadata_migrates_existing_database(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "legacy-runs.db"
+    with sqlite3.connect(path) as connection:
+        connection.execute(
+            """CREATE TABLE test_runs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                project_id INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                finished_at TEXT,
+                summary_json TEXT NOT NULL DEFAULT '{}'
+            )"""
+        )
+    db = Database(path)
+    project_id = db.create_project("旧库兼容")
+    old_call_id = db.create_run(project_id)
+    run_id = db.create_run(
+        project_id, label="模型接口回归", environment="测试环境",
+        workers=4, planned_total=96,
+    )
+    rows = {row["id"]: row for row in db.list_runs(project_id)}
+    assert rows[old_call_id]["workers"] == 1
+    assert rows[run_id]["label"] == "模型接口回归"
+    assert rows[run_id]["environment"] == "测试环境"
+    assert rows[run_id]["workers"] == 4
+    assert rows[run_id]["planned_total"] == 96
+    Database(path)
+    assert db.list_runs(project_id)[0]["label"] == "模型接口回归"

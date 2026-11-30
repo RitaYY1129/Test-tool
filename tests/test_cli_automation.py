@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from xml.etree import ElementTree
 
 from testpilot.cli import execute, main
 from testpilot.cases.exchange import export_cases, import_cases
@@ -84,8 +85,13 @@ def test_terminal_only_openapi_to_report_flow(tmp_path, capsys):
         assert main(["--db", str(db_path), "openapi-import", "--project", str(project_id), "--input", str(spec)]) == 0
         assert main(["--db", str(db_path), "cases-generate", "--project", str(project_id)]) == 0
         assert main(["--db", str(db_path), "cases-confirm", "--project", str(project_id)]) == 0
-        assert main(["--db", str(db_path), "run", "--project", str(project_id), "--environment", "staging"]) == 0
+        junit = tmp_path / "junit.xml"
+        html = tmp_path / "report.html"
+        assert main(["--db", str(db_path), "run", "--project", str(project_id), "--environment", "staging",
+                     "--junit", str(junit), "--html", str(html), "--enforce-quality-gate"]) == 0
         assert '"passed": 1' in capsys.readouterr().out
+        assert ElementTree.parse(junit).getroot().attrib["tests"] == "1"
+        assert "<html" in html.read_text(encoding="utf-8")
     finally:
         server.shutdown()
 

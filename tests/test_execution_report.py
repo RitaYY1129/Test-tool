@@ -46,6 +46,33 @@ def test_execute_and_report(tmp_path):
     assert "通过率" in html_path.read_text(encoding="utf-8")
 
 
+def test_response_time_uses_http_transport_duration(monkeypatch):
+    from datetime import timedelta
+
+    import httpx
+
+    from testpilot.engines.http_engine import execute_request
+
+    response = httpx.Response(200, json={"status": "ok"})
+    response.elapsed = timedelta(milliseconds=125)
+    monkeypatch.setattr(httpx, "request", lambda *args, **kwargs: response)
+    assert execute_request("GET", "http://127.0.0.1", "/").elapsed_ms == 125
+
+
+def test_stopped_batch_is_reported_as_stopped_in_serial_and_parallel():
+    from threading import Event
+
+    stopped = Event()
+    stopped.set()
+    cases = [{"id": case_id, "name": f"用例 {case_id}", "request": {"method": "GET", "path": "/"}}
+             for case_id in (1, 2)]
+    for workers in (1, 2):
+        results, summary = run_cases(cases, "http://127.0.0.1", stop_event=stopped, max_workers=workers)
+        assert len(results) == summary["skipped"] == 2
+        assert summary["stopped"] is True
+        assert all(result["stopped"] for result in results)
+
+
 def test_data_driven_parallel_and_cleanup():
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

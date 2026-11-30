@@ -95,3 +95,37 @@ def test_source_analysis_captures_methods_transactions_and_db_writes(tmp_path):
     assert any(item["symbol_type"] == "method" for item in analysis["symbols"])
     assert any(item["edge_type"] == "writes" and item["target_symbol"] == "db:orders" for item in analysis["edges"])
     assert any(item["evidence_type"] == "transaction_boundary" for item in analysis["evidence"])
+def test_source_call_graph_uses_csharp_and_java_syntax_trees(tmp_path):
+    from testpilot.domain.api import ApiDocument
+    from testpilot.parsers.source_analysis import analyze_source_tree
+
+    (tmp_path / "Order.cs").write_text('''
+public class OrderController {
+    private OrderService service;
+    public void Update() {
+        var demo = "service.NotAnInvocation()";
+        if (true) { service.Commit(1); }
+        this.Read();
+    }
+    public void Read() {}
+}
+public class OrderService { public void Commit(int orderId) {} }
+''', encoding="utf-8")
+    (tmp_path / "Order.java").write_text('''
+class OrderResource {
+    private OrderRepository repo;
+    void update() {
+        if (true) { repo.persist(1); }
+        repo.unknown();
+    }
+}
+class OrderRepository { void persist(int orderId) {} }
+''', encoding="utf-8")
+    result = analyze_source_tree(tmp_path, ApiDocument("Order", "", "", [], []), "source")
+    assert result["summary"]["ast_file_count"] == 2
+    calls = {(item["source_symbol"], item["target_symbol"], item["metadata"]["confidence"])
+             for item in result["edges"] if item["edge_type"] == "method_call"}
+    assert calls == {("OrderController.Update", "OrderService.Commit", "ast"),
+                     ("OrderController.Update", "OrderController.Read", "ast"),
+                     ("OrderResource.update", "OrderRepository.persist", "ast"),
+                     ("OrderResource.update", "repo.unknown", "unresolved")}
