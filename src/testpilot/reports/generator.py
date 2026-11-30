@@ -49,7 +49,8 @@ pre{{white-space:pre-wrap;word-break:break-word;margin:0}}details{{min-width:320
 def _row(result: dict[str, Any]) -> str:
     status = str(result.get("status", "error"))
     evidence = {key: result[key] for key in (
-        "error", "assertions", "request", "response_headers", "response_body", "cleanup_results"
+        "error", "assertions", "request", "response_headers", "response_body", "cleanup_results", "steps", "artifacts",
+        "fault_injection", "sampled_at",
     ) if key in result}
     detail = html.escape(json.dumps(evidence, ensure_ascii=False, indent=2, default=str))
     return (

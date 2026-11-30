@@ -15,6 +15,11 @@ dependencies = [
   "python-docx>=1.1",
   "pypdf>=5.0",
   "PyMySQL>=1.1",
+  "jsonschema>=4.23,<5",
+  "pymodbus>=3.11,<4",
+  "tree-sitter>=0.25,<0.27",
+  "tree-sitter-c-sharp>=0.23,<0.24",
+  "tree-sitter-java>=0.23,<0.24",
 ]
 
 [project.optional-dependencies]
@@ -22,13 +27,20 @@ dependencies = [
 # Keeping it optional allows the headless CLI/CI runner to work on 3.14.
 desktop = ["PySide6>=6.8"]
 dev = ["pytest>=8.0"]
+data = ["psycopg[binary]>=3.2,<4", "PyMySQL[rsa]>=1.1,<2"]
+ui = ["pytest-playwright>=0.7,<1", "pytest-html>=4,<5", "pytest-xdist>=3,<4", "Pillow>=11.3,<14"]
 
 [project.scripts]
 testpilot-ai = "testpilot.main:main"
+testpilot-web = "testpilot.web:main"
 testpilot-run = "testpilot.cli:main"
+testpilot-ui-run = "testpilot.engines.ui_runner:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"testpilot.engines" = ["ego_replay.mjs"]
 
 [tool.pytest.ini_options]
 pythonpath = ["src"]

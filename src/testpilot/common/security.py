@@ -16,7 +16,10 @@ def redact(value):
             # APIs commonly use camelCase (accessToken) while local config tends
             # to use snake_case (access_token). Treat both spellings equally.
             normalized = str(key).lower().replace("_", "").replace("-", "")
-            return normalized in {"authorization", "token", "accesstoken", "refreshtoken", "password", "secret", "apikey"}
+            return normalized in {
+                "authorization", "proxyauthorization", "cookie", "setcookie", "token",
+                "accesstoken", "refreshtoken", "jwt", "password", "secret", "apikey", "xapikey",
+            }
 
         return {key: ("***" if is_sensitive(key) else redact(item)) for key, item in value.items()}
     if isinstance(value, list):

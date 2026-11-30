@@ -43,7 +43,8 @@ def generate_plan(endpoints: list[dict], instruction: str = "", generated_cases:
     }
 
 
-def generate_cases(endpoints: list[dict], instruction: str = "") -> list[dict]:
+def generate_cases(endpoints: list[dict], instruction: str = "", *,
+                   request_defaults: dict | None = None) -> list[dict]:
     directions = _requested_directions(instruction)
     cases: list[dict] = []
     sequence = 1
@@ -59,7 +60,10 @@ def generate_cases(endpoints: list[dict], instruction: str = "") -> list[dict]:
         if value is not None:
             _set_request_value(case["request"], value[0], value[1])
         if omit is not None:
-            case["request"].setdefault("omit_parameters", []).append(omit["name"])
+            if request_defaults is not None:
+                case["request"]["query" if omit["location"] == "query" else "body"].pop(omit["name"], None)
+            else:
+                case["request"].setdefault("omit_parameters", []).append(omit["name"])
         if security:
             case["risk"] = "high"
         if assertion == "reject":
@@ -116,6 +120,16 @@ def generate_cases(endpoints: list[dict], instruction: str = "") -> list[dict]:
             "risk": "high" if method in {"POST", "PUT", "PATCH", "DELETE"} else "low",
             "_endpoint_title": endpoint.get("summary") or endpoint["path"],
         }
+        if request_defaults is not None:
+            defaults = copy.deepcopy(request_defaults)
+            request = base["request"]
+            defaults["query"] = {**request["query"], **(defaults.get("query") or {})}
+            if isinstance(request["body"], dict) and isinstance(defaults.get("body"), dict):
+                defaults["body"] = {**request["body"], **defaults["body"]}
+            request.update(defaults)
+            # 试跑保留当前环境的认证头和路径参数，只改变 Query 或 Body。
+            locations = {"query", "body"} if isinstance(request["body"], dict) else {"query"}
+            inputs = [item for item in inputs if item["location"] in locations]
 
         add(base, "正常请求", ["正向", "必要字段", "语义合法"])
 

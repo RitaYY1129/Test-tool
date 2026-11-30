@@ -76,7 +76,7 @@ class OpenApiParser:
                         module=str(tags[0]),
                         parameters=parameters,
                         request_body=request_body if isinstance(request_body, dict) else {},
-                        responses=operation.get("responses") or {},
+                        responses=self._resolve_local_references(operation.get("responses") or {}, data),
                         security=operation.get("security", global_security) or [],
                         source="swagger" if is_swagger else "openapi",
                         source_location=f"{source_name}#/paths/{route}/{method}",
@@ -131,7 +131,7 @@ class OpenApiParser:
 
     @classmethod
     def _resolve_local_references(cls, value: Any, document: dict[str, Any], seen: frozenset[str] = frozenset()) -> Any:
-        """Inline local OpenAPI refs so the debugger can render request fields."""
+        """解析本地 OpenAPI 引用，供接口调试和字段对比使用。"""
         if isinstance(value, list):
             return [cls._resolve_local_references(item, document, seen) for item in value]
         if not isinstance(value, dict):

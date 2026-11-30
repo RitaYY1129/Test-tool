@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import copy
-import base64
 from datetime import datetime
 from collections import Counter
 from typing import Callable
@@ -11,20 +10,23 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from testpilot.common.security import redact
 from testpilot.engines.assertions import evaluate
+from testpilot.engines.authentication import auth_headers
 from testpilot.engines.http_engine import execute_request
+from testpilot.engines.task_control import TaskControl
 from testpilot.engines.variables import extract_values, resolve
 
 
 def run_cases(cases: list[dict], base_url: str, common_headers: dict | None = None,
               on_result: Callable[[dict], None] | None = None, variables: dict | None = None,
-              stop_event: Event | None = None, max_workers: int = 1) -> tuple[list[dict], dict]:
+              stop_event: Event | None = None, max_workers: int = 1, *,
+              task: TaskControl | None = None) -> tuple[list[dict], dict]:
     started_at = datetime.now().isoformat(timespec="seconds")
     cases = _expand_data_sets(cases)
     if max_workers > 1 and all(_parallel_safe(case) for case in cases):
         results = []
         with ThreadPoolExecutor(max_workers=min(max_workers, 8)) as pool:
             futures = [
-                pool.submit(run_cases, [case], base_url, common_headers, None, variables, stop_event, 1)
+                pool.submit(run_cases, [case], base_url, common_headers, None, variables, stop_event, 1, task=task)
                 for case in cases
             ]
             for future in as_completed(futures):
@@ -40,9 +42,9 @@ def run_cases(cases: list[dict], base_url: str, common_headers: dict | None = No
         case = json.loads(stored["definition_json"]) if isinstance(stored.get("definition_json"), str) else stored
         case_id = stored.get("id")
         request = case["request"]
-        if stop_event and stop_event.is_set():
+        if (stop_event and stop_event.is_set()) or (task and task.is_set()):
             result = {"case_id": case_id, "name": case["name"], "status": "skipped", "elapsed_ms": 0,
-                      "error": "任务已停止"}
+                      "error": "任务已停止", "stopped": True}
             results.append(result)
             if on_result:
                 on_result(result)
@@ -55,21 +57,10 @@ def run_cases(cases: list[dict], base_url: str, common_headers: dict | None = No
             if on_result:
                 on_result(result)
             continue
-        headers = resolve({**(common_headers or {}), **(request.get("headers") or {})}, runtime_variables)
-        disable_auth = bool(request.get("disable_auth"))
-        if disable_auth:
-            auth_header_names = {
-                "authorization", "proxy-authorization", "x-api-key", "api-key", "apikey", "token",
-            }
-            headers = {key: value for key, value in headers.items() if str(key).lower() not in auth_header_names}
-        auth_type = str(runtime_variables.get("AUTH_TYPE", "")).lower()
-        if not disable_auth and auth_type in {"bearer", "jwt"} and runtime_variables.get("TOKEN"):
-            headers.setdefault("Authorization", f"Bearer {runtime_variables['TOKEN']}")
-        elif not disable_auth and auth_type == "basic":
-            raw = f"{runtime_variables.get('USERNAME','')}:{runtime_variables.get('PASSWORD','')}".encode()
-            headers.setdefault("Authorization", "Basic " + base64.b64encode(raw).decode())
-        elif not disable_auth and auth_type == "api_key" and runtime_variables.get("API_KEY"):
-            headers.setdefault(str(runtime_variables.get("API_KEY_HEADER", "X-API-Key")), runtime_variables["API_KEY"])
+        headers = auth_headers(
+            {**(common_headers or {}), **(request.get("headers") or {})},
+            runtime_variables, disabled=bool(request.get("disable_auth")),
+        )
         query = resolve(copy.deepcopy(request.get("query") or {}), runtime_variables)
         path_values = resolve(copy.deepcopy(request.get("path_parameters") or {}), runtime_variables)
         body = resolve(copy.deepcopy(request.get("body")), runtime_variables)
@@ -85,9 +76,10 @@ def run_cases(cases: list[dict], base_url: str, common_headers: dict | None = No
                       "error": "高风险用例未经人工确认"}
         else:
             try:
+                timeout = {"timeout": min(30, task.remaining())} if task else {}
                 response = execute_request(
                     request["method"], base_url, path, headers, body, query,
-                    request.get("content_type", "application/json"),
+                    request.get("content_type", "application/json"), **timeout,
                 )
                 assertion_results = [
                     evaluate(a, response.status_code, response.elapsed_ms, response.body) for a in case.get("assertions", [])
@@ -129,8 +121,11 @@ def run_cases(cases: list[dict], base_url: str, common_headers: dict | None = No
 def _summary(results: list[dict]) -> dict:
     counts = Counter(x["status"] for x in results)
     total = len(results)
-    return {"total": total, "passed": counts["passed"], "failed": counts["failed"], "error": counts["error"],
-            "skipped": counts["skipped"], "pass_rate": round(counts["passed"] * 100 / total, 2) if total else 0}
+    summary = {"total": total, "passed": counts["passed"], "failed": counts["failed"], "error": counts["error"],
+               "skipped": counts["skipped"], "pass_rate": round(counts["passed"] * 100 / total, 2) if total else 0}
+    if any(result.get("stopped") for result in results):
+        summary["stopped"] = True
+    return summary
 
 
 def _expand_data_sets(cases: list[dict]) -> list[dict]:

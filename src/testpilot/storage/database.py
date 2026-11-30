@@ -26,6 +26,8 @@ class Database:
 
     def initialize(self) -> None:
         with self.connect() as db:
+            if db.execute("PRAGMA journal_mode").fetchone()[0] != "wal":
+                db.execute("PRAGMA journal_mode = WAL").fetchone()
             db.executescript(
                 """
                 CREATE TABLE IF NOT EXISTS schema_version (
@@ -81,9 +83,69 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     status TEXT NOT NULL,
+                    label TEXT NOT NULL DEFAULT '',
+                    environment TEXT NOT NULL DEFAULT '',
+                    workers INTEGER NOT NULL DEFAULT 1,
+                    planned_total INTEGER NOT NULL DEFAULT 0,
                     started_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
                     finished_at TEXT,
                     summary_json TEXT NOT NULL DEFAULT '{}'
+                );
+                CREATE TABLE IF NOT EXISTS ci_feedback (
+                    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    run_key TEXT NOT NULL,
+                    payload_json TEXT NOT NULL,
+                    received_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    PRIMARY KEY(project_id, run_key)
+                );
+                CREATE TABLE IF NOT EXISTS reconciliation_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    config_key TEXT NOT NULL,
+                    label TEXT NOT NULL,
+                    report_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE INDEX IF NOT EXISTS reconciliation_project_config
+                    ON reconciliation_runs(project_id, config_key, id DESC);
+                CREATE TABLE IF NOT EXISTS scenario_cases (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    steps_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS coverage_catalogs (
+                    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    release TEXT NOT NULL,
+                    catalog_json TEXT NOT NULL,
+                    PRIMARY KEY (project_id, release)
+                );
+                CREATE TABLE IF NOT EXISTS test_suites (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL,
+                    selection_json TEXT NOT NULL,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                );
+                CREATE TABLE IF NOT EXISTS suite_schedules (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    suite_id INTEGER NOT NULL REFERENCES test_suites(id) ON DELETE CASCADE,
+                    environment TEXT NOT NULL,
+                    interval_minutes INTEGER NOT NULL,
+                    enabled INTEGER NOT NULL DEFAULT 0,
+                    next_run_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    last_run_id INTEGER REFERENCES test_runs(id) ON DELETE SET NULL,
+                    last_error TEXT NOT NULL DEFAULT '',
+                    UNIQUE(project_id, suite_id, environment)
+                );
+                CREATE TABLE IF NOT EXISTS web_elements (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+                    name TEXT NOT NULL COLLATE NOCASE,
+                    locator_json TEXT NOT NULL,
+                    UNIQUE(project_id,name)
                 );
                 CREATE TABLE IF NOT EXISTS test_results (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -114,9 +176,14 @@ class Database:
                 """
             )
             self._ensure_column(db, "environments", "variables_json", "TEXT NOT NULL DEFAULT '{}'")
+            self._ensure_column(db, "environments", "ui_base_url", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(db, "environments", "secrets_encrypted", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(db, "environments", "capabilities_json", "TEXT NOT NULL DEFAULT '{}'")
             self._ensure_column(db, "environments", "secret_refs_json", "TEXT NOT NULL DEFAULT '[]'")
+            self._ensure_column(db, "test_runs", "label", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(db, "test_runs", "environment", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(db, "test_runs", "workers", "INTEGER NOT NULL DEFAULT 1")
+            self._ensure_column(db, "test_runs", "planned_total", "INTEGER NOT NULL DEFAULT 0")
             self._apply_migrations(db)
 
     @staticmethod
@@ -503,19 +570,60 @@ class Database:
         if column not in existing:
             db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
 
-    def create_project(self, name: str, mode: str = "document") -> int:
+    def create_project(self, name: str, mode: str = "document", *, environment_name: str = "测试环境",
+                       base_url: str = "", ui_base_url: str = "", authorized: bool = False, initial_release: dict | None = None) -> int:
         with self.connect() as db:
             cur = db.execute("INSERT INTO projects(name, mode) VALUES (?, ?)", (name.strip(), mode))
             project_id = int(cur.lastrowid)
             db.execute(
-                "INSERT INTO environments(project_id, name) VALUES (?, '测试环境')",
-                (project_id,),
+                "INSERT INTO environments(project_id, name, base_url, ui_base_url) VALUES (?, ?, ?, ?)",
+                (project_id, environment_name, base_url, ui_base_url),
             )
+            if authorized and (base_url or ui_base_url):
+                db.execute("INSERT INTO app_settings(key, value) VALUES (?, '1')",
+                           (f"environment_authorized:{project_id}:{environment_name}",))
+            if initial_release:
+                version = initial_release["version"]
+                catalog = {"metadata": {**initial_release, "environment": environment_name, "status": "draft"}}
+                db.execute("INSERT INTO coverage_catalogs VALUES (?, ?, ?)",
+                           (project_id, version, json.dumps(catalog, ensure_ascii=False)))
             return project_id
 
     def list_projects(self) -> list[dict]:
         with self.connect() as db:
             return [dict(row) for row in db.execute("SELECT * FROM projects ORDER BY updated_at DESC, id DESC")]
+
+    def rename_project(self, project_id: int, name: str, *, environment: dict | None = None,
+                       release: tuple[str, dict] | None = None) -> None:
+        with self.connect() as db:
+            if not db.execute("UPDATE projects SET name=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                              (name, project_id)).rowcount:
+                raise LookupError("项目不存在。")
+            if environment:
+                env_name = environment["name"]
+                if not db.execute("UPDATE environments SET base_url=?, ui_base_url=COALESCE(?, ui_base_url) WHERE project_id=? AND name=?",
+                                  (environment["base_url"], environment.get("ui_base_url"), project_id, env_name)).rowcount:
+                    raise LookupError("运行环境不存在。")
+                db.execute("""INSERT INTO app_settings(key,value) VALUES (?,?)
+                              ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                           (f"environment_authorized:{project_id}:{env_name}", "1" if environment["authorized"] else "0"))
+            if release:
+                version, catalog = release
+                db.execute("""INSERT INTO coverage_catalogs VALUES(?,?,?)
+                              ON CONFLICT(project_id,release) DO UPDATE SET catalog_json=excluded.catalog_json""",
+                           (project_id, version, json.dumps(catalog, ensure_ascii=False)))
+
+    def project_inventory(self) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT p.id, p.name, p.updated_at,
+                          (SELECT COUNT(*) FROM environments WHERE project_id=p.id) AS environments,
+                          (SELECT COUNT(*) FROM test_cases WHERE project_id=p.id) AS api_cases,
+                          (SELECT COUNT(*) FROM scenario_cases WHERE project_id=p.id) AS scenarios,
+                          (SELECT COUNT(*) FROM test_runs WHERE project_id=p.id) AS runs
+                   FROM projects p WHERE p.mode <> 'ui_automation'
+                   ORDER BY p.updated_at DESC, p.id DESC"""
+            )]
 
     def list_project_overviews(self) -> list[dict]:
         with self.connect() as db:
@@ -544,9 +652,21 @@ class Database:
             )
             return [dict(row) for row in rows]
 
-    def delete_project(self, project_id: int) -> None:
+    def delete_project(self, project_id: int, *, expected_name: str | None = None) -> None:
         with self.connect() as db:
+            if expected_name is not None:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute("SELECT name FROM projects WHERE id=?", (project_id,)).fetchone()
+                if row is None or row["name"] != expected_name:
+                    raise ValueError("项目名称已变化，请刷新后重新确认。")
+                if db.execute("SELECT 1 FROM test_runs WHERE project_id=? AND status='running' LIMIT 1", (project_id,)).fetchone():
+                    raise ValueError("当前项目还有运行中的任务，请先结束任务。")
             db.execute("DELETE FROM projects WHERE id = ?", (project_id,))
+
+    def delete_test_runs(self, project_id: int, run_ids: list[int]) -> None:
+        with self.connect() as db:
+            for run_id in set(run_ids):
+                db.execute("DELETE FROM test_runs WHERE id=? AND project_id=?", (run_id, project_id))
 
     def save_document(self, project_id: int, name: str, document, report) -> int:
         metadata = {
@@ -1020,6 +1140,12 @@ class Database:
                  json.dumps(result, ensure_ascii=False)),
             )
 
+    def list_workflow_step_results(self, run_id: int) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM workflow_step_runs WHERE run_id=? ORDER BY step_order,id", (run_id,)
+            )]
+
     def finish_workflow_run(self, run_id: int, status: str, summary: dict) -> None:
         with self.connect() as db:
             db.execute(
@@ -1027,13 +1153,20 @@ class Database:
                 (status, json.dumps(summary, ensure_ascii=False), run_id),
             )
 
-    def save_workflow_trace(self, run_id: int, trace: dict, status: str = "completed") -> int:
+    def save_workflow_trace(self, run_id: int, trace: dict, status: str = "completed", *, trace_row_id=None) -> int:
         with self.connect() as db:
-            cur = db.execute(
-                "INSERT INTO workflow_traces(run_id,trace_id,status,definition_json) VALUES (?,?,?,?)",
-                (run_id, trace.get("trace_id", ""), status, json.dumps(trace, ensure_ascii=False)),
-            )
-            trace_row_id = int(cur.lastrowid)
+            definition = json.dumps(trace, ensure_ascii=False)
+            if trace_row_id is None:
+                cur = db.execute(
+                    "INSERT INTO workflow_traces(run_id,trace_id,status,definition_json) VALUES (?,?,?,?)",
+                    (run_id, trace.get("trace_id", ""), status, definition),
+                )
+                trace_row_id = int(cur.lastrowid)
+            else:
+                cur = db.execute("UPDATE workflow_traces SET status=?,definition_json=? WHERE id=? AND run_id=?",
+                                 (status, definition, trace_row_id, run_id))
+                if cur.rowcount != 1:
+                    raise LookupError("Trace 运行记录不存在。")
             db.executemany(
                 """INSERT INTO workflow_trace_events(trace_id,kind,name,status,timestamp,source,data_json)
                    VALUES (?,?,?,?,?,?,?)""",
@@ -1043,9 +1176,35 @@ class Database:
             )
             return trace_row_id
 
-    def get_workflow_trace(self, trace_row_id: int) -> dict | None:
+    def accept_workflow_spans(self, spans: list[tuple[str, dict]]) -> int:
+        rejected = 0
         with self.connect() as db:
-            row = db.execute("SELECT * FROM workflow_traces WHERE id=?", (trace_row_id,)).fetchone()
+            db.execute("BEGIN IMMEDIATE")
+            for trace_id, event in spans:
+                trace = db.execute("""SELECT id FROM workflow_traces WHERE trace_id=?
+                                   AND json_extract(definition_json, '$.external_capture')=1""", (trace_id,)).fetchone()
+                if trace is None:
+                    rejected += 1
+                    continue
+                trace_row_id = trace["id"]
+                stored = db.execute("""SELECT COUNT(*), MAX(json_extract(data_json, '$.span_id')=?)
+                                    FROM workflow_trace_events WHERE trace_id=? AND kind='otlp.span'""",
+                                    (event["data"]["span_id"], trace_row_id)).fetchone()
+                if stored[1]:
+                    continue
+                if stored[0] >= 2000:
+                    rejected += 1
+                    continue
+                db.execute("""INSERT INTO workflow_trace_events(trace_id,kind,name,status,timestamp,source,data_json)
+                           VALUES (?,?,?,?,?,?,?)""", (trace_row_id, event["kind"], event["name"], event["status"],
+                            event["timestamp"], event["source"], json.dumps(event["data"], ensure_ascii=False)))
+        return rejected
+
+    def get_workflow_trace(self, trace_row_id: int, *, project_id: int | None = None) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("""SELECT t.* FROM workflow_traces t JOIN workflow_runs r ON r.id=t.run_id
+                             WHERE t.id=? AND (? IS NULL OR r.project_id=?)""",
+                             (trace_row_id, project_id, project_id)).fetchone()
             if not row:
                 return None
             value = dict(row)
@@ -1141,7 +1300,8 @@ class Database:
 
     def save_environment(self, project_id: int, name: str, base_url: str, headers: dict,
                          variables: dict | None = None, secrets_encrypted: str = "",
-                         *, capabilities: dict | None = None, secret_refs: list[str] | None = None) -> None:
+                         *, capabilities: dict | None = None, secret_refs: list[str] | None = None,
+                         authorized: bool | None = None, ui_base_url: str | None = None) -> None:
         with self.connect() as db:
             existing = db.execute(
                 "SELECT capabilities_json,secret_refs_json FROM environments WHERE project_id=? AND name=?",
@@ -1156,16 +1316,21 @@ class Database:
             if not isinstance(stored_secret_refs, list) or not all(isinstance(item, str) and item.strip() for item in stored_secret_refs):
                 raise ValueError("环境 secret_refs 必须是非空字符串列表")
             db.execute(
-                """INSERT INTO environments(project_id,name,base_url,headers_json,variables_json,secrets_encrypted,capabilities_json,secret_refs_json)
-                   VALUES (?,?,?,?,?,?,?,?)
+                """INSERT INTO environments(project_id,name,base_url,headers_json,variables_json,secrets_encrypted,capabilities_json,secret_refs_json,ui_base_url)
+                   VALUES (?,?,?,?,?,?,?,?,COALESCE(?, ''))
                    ON CONFLICT(project_id,name) DO UPDATE SET base_url=excluded.base_url,
                    headers_json=excluded.headers_json,variables_json=excluded.variables_json,
                    secrets_encrypted=excluded.secrets_encrypted,capabilities_json=excluded.capabilities_json,
-                   secret_refs_json=excluded.secret_refs_json""",
+                   secret_refs_json=excluded.secret_refs_json,ui_base_url=COALESCE(?,environments.ui_base_url)""",
                 (project_id, name.strip(), base_url.strip(), json.dumps(headers, ensure_ascii=False),
                  json.dumps(variables or {}, ensure_ascii=False), secrets_encrypted,
-                 json.dumps(stored_capabilities, ensure_ascii=False), json.dumps(stored_secret_refs, ensure_ascii=False)),
+                 json.dumps(stored_capabilities, ensure_ascii=False), json.dumps(stored_secret_refs, ensure_ascii=False),
+                 ui_base_url, ui_base_url),
             )
+            if authorized is not None:
+                db.execute("""INSERT INTO app_settings(key,value) VALUES (?,?)
+                              ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
+                           (f"environment_authorized:{project_id}:{name.strip()}", "1" if authorized else "0"))
 
     def save_project_adapter(self, project_id: int, project_key: str, definition: dict,
                              adapter_kind: str = "external", schema_version: str = "1.0") -> int:
@@ -1366,11 +1531,278 @@ class Database:
         with self.connect() as db:
             db.execute("DELETE FROM test_cases WHERE id=?", (case_id,))
 
+    def delete_test_cases(self, project_id: int, case_ids: list[int]) -> None:
+        with self.connect() as db:
+            db.executemany("DELETE FROM test_cases WHERE id=? AND project_id=?",
+                           ((case_id, project_id) for case_id in set(case_ids)))
+
     def list_runs(self, project_id: int) -> list[dict]:
         with self.connect() as db:
             return [dict(row) for row in db.execute(
                 "SELECT * FROM test_runs WHERE project_id=? ORDER BY id DESC", (project_id,)
             )]
+
+    def save_ci_feedback(self, project_id: int, key: str, payload: dict) -> bool:
+        with self.connect() as db:
+            encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+            cursor = db.execute("INSERT OR IGNORE INTO ci_feedback(project_id,run_key,payload_json) VALUES(?,?,?)",
+                                (project_id, key, encoded))
+            row = db.execute("SELECT payload_json FROM ci_feedback WHERE project_id=? AND run_key=?", (project_id, key)).fetchone()
+            if row[0] != encoded:
+                raise ValueError("该 CI 执行标识已对应另一份结果。")
+            return bool(cursor.rowcount)
+
+    def list_ci_feedback(self, project_id: int) -> list[dict]:
+        with self.connect() as db:
+            return [{"key": row["run_key"], "received_at": row["received_at"], **json.loads(row["payload_json"])}
+                    for row in db.execute("SELECT * FROM ci_feedback WHERE project_id=? ORDER BY received_at DESC,rowid DESC LIMIT 100",
+                                          (project_id,))]
+
+    def save_reconciliation(self, project_id: int, config_key: str, label: str, report: dict) -> int:
+        with self.connect() as db:
+            cursor = db.execute(
+                "INSERT INTO reconciliation_runs(project_id,config_key,label,report_json) VALUES(?,?,?,?)",
+                (project_id, config_key, label, json.dumps(report, ensure_ascii=False)),
+            )
+            return cursor.lastrowid
+
+    def list_reconciliations(self, project_id: int) -> list[dict]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT id,label,created_at,json_extract(report_json,'$.counts') AS counts
+                   FROM reconciliation_runs WHERE project_id=? ORDER BY id DESC LIMIT 50""", (project_id,))
+            return [{**dict(row), "counts": json.loads(row["counts"])} for row in rows]
+
+    def get_reconciliation(self, project_id: int, run_id: int):
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM reconciliation_runs WHERE project_id=? AND id=?", (project_id, run_id)).fetchone()
+            if row is None:
+                return None
+            previous = db.execute(
+                """SELECT id,report_json FROM reconciliation_runs WHERE project_id=? AND config_key=? AND id<?
+                   ORDER BY id DESC LIMIT 1""", (project_id, row["config_key"], run_id)).fetchone()
+        return {**json.loads(row["report_json"]), "id": run_id, "label": row["label"], "created_at": row["created_at"],
+                "previous": {"id": previous["id"], **json.loads(previous["report_json"])} if previous else None}
+
+    def reconciliation_gate(self, project_id: int, run_id: int | None = None) -> dict | None:
+        setting = f"reconciliation_gate:{project_id}"
+        with self.connect() as db:
+            if run_id is not None:
+                row = db.execute("SELECT config_key FROM reconciliation_runs WHERE project_id=? AND id=?",
+                                 (project_id, run_id)).fetchone()
+                if row is None:
+                    raise LookupError("对账记录不存在。")
+                db.execute("INSERT INTO app_settings(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                           (setting, row["config_key"]))
+            rule = db.execute("SELECT value FROM app_settings WHERE key=?", (setting,)).fetchone()
+            if rule is None or not rule[0]:
+                return None
+            current = db.execute(
+                "SELECT id,label,report_json FROM reconciliation_runs WHERE project_id=? AND config_key=? ORDER BY id DESC LIMIT 1",
+                (project_id, rule[0]),
+            ).fetchone()
+        if current is None:
+            return {"id": None, "label": "", "count": None}
+        counts = json.loads(current["report_json"])["counts"]
+        return {"id": current["id"], "label": current["label"],
+                "count": sum(counts[name] for name in ("changed", "left_only", "right_only"))}
+
+    def workbench(self) -> dict:
+        with self.connect() as db:
+            recent = [dict(row) for row in db.execute(
+                """SELECT r.*, p.name AS project_name FROM test_runs r JOIN projects p ON p.id=r.project_id
+                   WHERE p.mode <> 'ui_automation' ORDER BY r.id DESC LIMIT 10"""
+            )]
+            active = {row["project_id"]: row["count"] for row in db.execute(
+                """SELECT r.project_id, COUNT(*) AS count FROM test_runs r JOIN projects p ON p.id=r.project_id
+                   WHERE p.mode <> 'ui_automation' AND r.status='running' GROUP BY r.project_id"""
+            )}
+            reviews = [dict(row) for row in db.execute(
+                """SELECT p.id AS project_id, p.name AS project_name, COUNT(*) AS count
+                   FROM test_cases c JOIN projects p ON p.id=c.project_id
+                   WHERE p.mode <> 'ui_automation' AND c.review_status='draft'
+                   GROUP BY p.id ORDER BY count DESC, p.id DESC"""
+            )]
+        return {"recent": recent, "active": active, "reviews": reviews}
+
+    def storage_status(self) -> dict:
+        with self.connect() as db:
+            journal_mode = db.execute("PRAGMA journal_mode").fetchone()[0]
+        return {"database": str(self.path.resolve()), "bytes": self.path.stat().st_size, "journal_mode": journal_mode}
+
+    def get_project_run(self, project_id: int, run_id: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM test_runs WHERE id=? AND project_id=?", (run_id, project_id)).fetchone()
+            return dict(row) if row else None
+
+    def list_coverage_releases(self, project_id: int) -> list[str]:
+        with self.connect() as db:
+            return [row[0] for row in db.execute(
+                "SELECT release FROM coverage_catalogs WHERE project_id=? ORDER BY release", (project_id,)
+            )]
+
+    def get_coverage_catalog(self, project_id: int, release: str) -> dict:
+        with self.connect() as db:
+            row = db.execute("SELECT catalog_json FROM coverage_catalogs WHERE project_id=? AND release=?",
+                             (project_id, release)).fetchone()
+            return json.loads(row[0]) if row else {}
+
+    def save_coverage_catalog(self, project_id: int, release: str, catalog: dict) -> None:
+        with self.connect() as db:
+            db.execute("""INSERT INTO coverage_catalogs VALUES(?,?,?)
+                          ON CONFLICT(project_id,release) DO UPDATE SET catalog_json=excluded.catalog_json""",
+                       (project_id, release, json.dumps(catalog, ensure_ascii=False)))
+
+    def delete_coverage_catalog(self, project_id: int, release: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM coverage_catalogs WHERE project_id=? AND release=?", (project_id, release))
+
+    def list_coverage_evidence(self, project_id: int, release: str, *, since: str = "") -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT run.id AS run_id, run.summary_json, run.finished_at, run.environment,
+                          result.case_id, result.status, result.result_json, result.elapsed_ms
+                   FROM test_runs run JOIN test_results result ON result.run_id=run.id
+                   WHERE run.project_id=? AND run.status<>'running'
+                     AND (?='' OR json_extract(run.summary_json, '$.environment_version')=?)
+                     AND (?='' OR run.finished_at >= ?)
+                   ORDER BY run.id DESC, result.id DESC""", (project_id, release, release, since, since)
+            )]
+
+    def list_scenario_cases(self, project_id: int) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id, name FROM scenario_cases WHERE project_id=? ORDER BY updated_at DESC, id DESC", (project_id,)
+            )]
+
+    def list_suites(self, project_id: int) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT * FROM test_suites WHERE project_id=? ORDER BY id DESC", (project_id,)
+            )]
+
+    def list_web_elements(self, project_id: int) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id,name,locator_json FROM web_elements WHERE project_id=? ORDER BY name,id", (project_id,)
+            )]
+
+    def save_web_element(self, project_id: int, name: str, locator: dict, element_id: int | None) -> int:
+        data = json.dumps(locator, ensure_ascii=False)
+        with self.connect() as db:
+            try:
+                if element_id is None:
+                    return int(db.execute("INSERT INTO web_elements(project_id,name,locator_json) VALUES(?,?,?)",
+                                          (project_id, name, data)).lastrowid)
+                cursor = db.execute("UPDATE web_elements SET name=?,locator_json=? WHERE id=? AND project_id=?",
+                                    (name, data, element_id, project_id))
+            except sqlite3.IntegrityError as error:
+                raise ValueError("当前项目已有同名元素。") from error
+            if not cursor.rowcount:
+                raise LookupError("页面元素不存在。")
+            return element_id
+
+    def delete_web_element(self, project_id: int, element_id: int) -> None:
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            used = db.execute(
+                """SELECT scenario.name FROM scenario_cases scenario JOIN json_each(scenario.steps_json) step
+                   WHERE scenario.project_id=? AND json_extract(step.value,'$.element_id')=? LIMIT 1""",
+                (project_id, element_id),
+            ).fetchone()
+            if used:
+                raise ValueError(f"用例「{used['name']}」仍引用该元素，请先修改用例。")
+            if not db.execute("DELETE FROM web_elements WHERE project_id=? AND id=?", (project_id, element_id)).rowcount:
+                raise LookupError("页面元素不存在。")
+
+    def get_suite(self, project_id: int, suite_id: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM test_suites WHERE project_id=? AND id=?", (project_id, suite_id)).fetchone()
+            return dict(row) if row else None
+
+    def save_suite(self, project_id: int, name: str, selection: dict, suite_id: int | None = None) -> int:
+        document = json.dumps(selection, ensure_ascii=False)
+        with self.connect() as db:
+            if suite_id is None:
+                cursor = db.execute("INSERT INTO test_suites(project_id,name,selection_json) VALUES(?,?,?)",
+                                    (project_id, name, document))
+                return int(cursor.lastrowid)
+            cursor = db.execute("UPDATE test_suites SET name=?,selection_json=?,updated_at=CURRENT_TIMESTAMP "
+                                "WHERE project_id=? AND id=?", (name, document, project_id, suite_id))
+            if not cursor.rowcount:
+                raise LookupError("套件不存在。")
+            return suite_id
+
+    def delete_suite(self, project_id: int, suite_id: int) -> None:
+        with self.connect() as db:
+            if not db.execute("DELETE FROM test_suites WHERE project_id=? AND id=?", (project_id, suite_id)).rowcount:
+                raise LookupError("套件不存在。")
+
+    def list_scenario_assets(self, project_id: int) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                "SELECT id, name, steps_json, updated_at FROM scenario_cases WHERE project_id=? ORDER BY updated_at DESC, id DESC",
+                (project_id,),
+            )]
+
+    def get_scenario_case(self, project_id: int, case_id: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM scenario_cases WHERE project_id=? AND id=?", (project_id, case_id)).fetchone()
+            return dict(row) if row else None
+
+    def save_scenario_case(self, project_id: int, name: str, steps: list[dict], case_id: int | None = None) -> int:
+        values = (name, json.dumps(steps, ensure_ascii=False))
+        elements = {step["element_id"] for step in steps if "element_id" in step}
+        with self.connect() as db:
+            if elements:
+                db.execute("BEGIN IMMEDIATE")
+                known = {row[0] for row in db.execute("SELECT id FROM web_elements WHERE project_id=?", (project_id,))}
+                if not elements <= known:
+                    raise ValueError("用例引用了当前项目中不存在的页面元素。")
+            if case_id is None:
+                return int(db.execute(
+                    "INSERT INTO scenario_cases(project_id,name,steps_json) VALUES (?,?,?)", (project_id, *values)
+                ).lastrowid)
+            updated = db.execute(
+                "UPDATE scenario_cases SET name=?, steps_json=?, updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?",
+                (*values, project_id, case_id),
+            )
+            if not updated.rowcount:
+                raise LookupError("混编用例不存在。")
+            return case_id
+
+    def delete_scenario_case(self, project_id: int, case_id: int) -> None:
+        with self.connect() as db:
+            if not db.execute("DELETE FROM scenario_cases WHERE project_id=? AND id=?", (project_id, case_id)).rowcount:
+                raise LookupError("混编用例不存在。")
+
+    def list_run_case_names(self, project_id: int) -> dict[int, list[str]]:
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT DISTINCT result.run_id, COALESCE(NULLIF(
+                       json_extract(result.result_json, '$.name'), ''), test_case.name) AS name
+                   FROM test_results AS result
+                   JOIN test_runs AS run ON run.id = result.run_id
+                   LEFT JOIN test_cases AS test_case ON test_case.id = result.case_id
+                   WHERE run.project_id = ?""",
+                (project_id,),
+            )
+            names = {}
+            for row in rows:
+                if row["name"]:
+                    names.setdefault(row["run_id"], []).append(str(row["name"]))
+            return names
+
+    def list_run_result_counts(self, project_id: int) -> dict[int, dict[str, int]]:
+        with self.connect() as db:
+            rows = db.execute("""SELECT result.run_id, result.status, COUNT(*) AS count
+                FROM test_results AS result JOIN test_runs AS run ON run.id = result.run_id
+                WHERE run.project_id = ? GROUP BY result.run_id, result.status""", (project_id,))
+            counts = {}
+            for row in rows:
+                counts.setdefault(row["run_id"], {})[row["status"]] = row["count"]
+            return counts
 
     def trend_summary(self, project_id: int, limit: int = 20) -> list[dict]:
         """Recent runs for a compact pass-rate/failure trend chart or CI UI."""
@@ -1412,6 +1844,40 @@ class Database:
         with self.connect() as db:
             db.execute("UPDATE scheduled_tasks SET last_run_at=CURRENT_TIMESTAMP, next_run_at=datetime('now', '+' || interval_minutes || ' minutes') WHERE id=?", (schedule_id,))
 
+    def suite_schedules(self, project_id: int) -> list[dict]:
+        with self.connect() as db:
+            return [dict(row) for row in db.execute(
+                """SELECT s.*,su.name AS suite,r.status AS last_status,r.summary_json FROM suite_schedules s
+                   JOIN test_suites su ON su.id=s.suite_id LEFT JOIN test_runs r ON r.id=s.last_run_id
+                   WHERE s.project_id=? ORDER BY s.id DESC""", (project_id,)
+            )]
+
+    def add_suite_schedule(self, project_id: int, suite_id: int, environment: str, interval: int) -> None:
+        with self.connect() as db:
+            try:
+                db.execute("INSERT INTO suite_schedules(project_id,suite_id,environment,interval_minutes) VALUES(?,?,?,?)",
+                           (project_id, suite_id, environment, interval))
+            except sqlite3.IntegrityError as error:
+                raise ValueError("该套件在当前环境已登记定时任务。") from error
+
+    def enable_suite_schedule(self, project_id: int, schedule_id: int, enabled: bool) -> None:
+        with self.connect() as db:
+            if not db.execute("""UPDATE suite_schedules SET enabled=?,last_error='',
+                    next_run_at=datetime('now', '+' || interval_minutes || ' minutes') WHERE id=? AND project_id=?""",
+                              (int(enabled), schedule_id, project_id)).rowcount:
+                raise LookupError("定时任务不存在。")
+
+    def claim_due_suite_schedule(self) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("""UPDATE suite_schedules SET next_run_at=datetime('now', '+' || interval_minutes || ' minutes')
+                  WHERE id=(SELECT id FROM suite_schedules WHERE enabled=1 AND next_run_at<=CURRENT_TIMESTAMP
+                            ORDER BY next_run_at,id LIMIT 1) RETURNING *""").fetchone()
+            return dict(row) if row else None
+
+    def finish_suite_schedule(self, schedule_id: int, run_id: int | None, error: str = "") -> None:
+        with self.connect() as db:
+            db.execute("UPDATE suite_schedules SET last_run_id=?,last_error=? WHERE id=?", (run_id, error, schedule_id))
+
     def audit(self, project_id: int | None, action: str, details: dict | None = None) -> None:
         with self.connect() as db:
             db.execute(
@@ -1431,10 +1897,26 @@ class Database:
             row = db.execute("SELECT value FROM app_settings WHERE key=?", (key,)).fetchone()
             return str(row["value"]) if row else default
 
-    def save_test_cases(self, project_id: int, cases: list[dict]) -> list[int]:
+    def save_test_cases(self, project_id: int, cases: list[dict], *, skip_existing: bool = False) -> list[int]:
         ids: list[int] = []
+
+        def identity(case: dict) -> str:
+            return json.dumps({key: value for key, value in case.items() if key not in {"id", "review_status"}},
+                              sort_keys=True, ensure_ascii=False)
+
         with self.connect() as db:
+            if skip_existing:
+                # 避免两个生成任务同时检查后写入相同草稿。
+                db.execute("BEGIN IMMEDIATE")
+                existing = {identity(json.loads(row["definition_json"])) for row in db.execute(
+                    "SELECT definition_json FROM test_cases WHERE project_id=?", (project_id,)
+                )}
             for case in cases:
+                if skip_existing:
+                    signature = identity(case)
+                    if signature in existing:
+                        continue
+                    existing.add(signature)
                 cur = db.execute(
                     """INSERT INTO test_cases(project_id,endpoint_id,name,priority,review_status,definition_json)
                        VALUES (?,?,?,?,?,?)""",
@@ -1450,15 +1932,43 @@ class Database:
                 "SELECT * FROM test_cases WHERE project_id=? ORDER BY id", (project_id,)
             )]
 
+    def get_test_case(self, project_id: int, case_id: int) -> dict | None:
+        with self.connect() as db:
+            row = db.execute("SELECT * FROM test_cases WHERE project_id=? AND id=?", (project_id, case_id)).fetchone()
+            return dict(row) if row else None
+
     def update_case_status(self, case_id: int, status: str) -> None:
         if status not in {"draft", "confirmed", "archived"}:
             raise ValueError("无效的用例状态")
         with self.connect() as db:
             db.execute("UPDATE test_cases SET review_status=? WHERE id=?", (status, case_id))
 
-    def create_run(self, project_id: int) -> int:
+    def confirm_test_cases(self, project_id: int, ids: list[int], *, allow_write: bool, draft_only: bool) -> list[int]:
         with self.connect() as db:
-            cur = db.execute("INSERT INTO test_runs(project_id,status) VALUES (?,'running')", (project_id,))
+            db.execute("BEGIN IMMEDIATE")
+            rows = db.execute(
+                "SELECT id, review_status, definition_json FROM test_cases WHERE project_id=? AND id IN (SELECT value FROM json_each(?))",
+                (project_id, json.dumps(ids)),
+            ).fetchall()
+            if len(rows) != len(ids):
+                raise ValueError("选择的用例有变动，请刷新列表后重试。")
+            rows = [row for row in rows if not draft_only or row["review_status"] == "draft"]
+            if not allow_write and any(json.loads(row["definition_json"]).get("risk") == "high" for row in rows):
+                raise ValueError("请确认所选用例中的高风险操作。")
+            confirmed = [row["id"] for row in rows]
+            db.execute("UPDATE test_cases SET review_status='confirmed' WHERE project_id=? AND id IN (SELECT value FROM json_each(?))",
+                       (project_id, json.dumps(confirmed)))
+            return confirmed
+
+    def create_run(self, project_id: int, *, label: str = "", environment: str = "",
+                   workers: int = 1, planned_total: int = 0, metadata: dict | None = None) -> int:
+        with self.connect() as db:
+            cur = db.execute(
+                """INSERT INTO test_runs(project_id,status,label,environment,workers,planned_total,summary_json)
+                   VALUES (?,'running',?,?,?,?,?)""",
+                (project_id, label.strip(), environment.strip(), max(1, int(workers)),
+                 max(0, int(planned_total)), json.dumps(metadata or {}, ensure_ascii=False)),
+            )
             return int(cur.lastrowid)
 
     def save_result(self, run_id: int, case_id: int | None, result: dict) -> None:
@@ -1468,11 +1978,13 @@ class Database:
                 (run_id, case_id, result["status"], result.get("elapsed_ms", 0), json.dumps(result, ensure_ascii=False)),
             )
 
-    def finish_run(self, run_id: int, summary: dict) -> None:
+    def finish_run(self, run_id: int, summary: dict, status: str = "completed") -> None:
+        if status not in {"completed", "failed"}:
+            raise ValueError("无效的任务状态")
         with self.connect() as db:
             db.execute(
-                "UPDATE test_runs SET status='completed',finished_at=CURRENT_TIMESTAMP,summary_json=? WHERE id=?",
-                (json.dumps(summary, ensure_ascii=False), run_id),
+                "UPDATE test_runs SET status=?,finished_at=CURRENT_TIMESTAMP,summary_json=? WHERE id=?",
+                (status, json.dumps(summary, ensure_ascii=False), run_id),
             )
 
     def get_run_results(self, run_id: int) -> list[dict]:
@@ -1481,6 +1993,23 @@ class Database:
                 """SELECT r.*,c.name FROM test_results r
                    LEFT JOIN test_cases c ON c.id=r.case_id WHERE r.run_id=? ORDER BY r.id""", (run_id,)
             )]
+
+    def list_report_modules(self, project_id: int) -> dict[int, list[str]]:
+        """Return endpoint modules exercised by each interface test run."""
+        modules: dict[int, list[str]] = {}
+        with self.connect() as db:
+            rows = db.execute(
+                """SELECT DISTINCT run.id AS run_id, endpoint.module AS module
+                   FROM test_runs run
+                   JOIN test_results result ON result.run_id = run.id
+                   JOIN test_cases test_case ON test_case.id = result.case_id
+                   JOIN api_endpoints endpoint ON endpoint.id = test_case.endpoint_id
+                   WHERE run.project_id = ? AND TRIM(endpoint.module) <> ''""",
+                (project_id,),
+            )
+            for row in rows:
+                modules.setdefault(int(row["run_id"]), []).append(str(row["module"]))
+        return modules
 
     def save_report(self, run_id: int, html_path: str, json_path: str,
                     report_type: str = "接口契约报告", route: str = "route_b",
@@ -1492,10 +2021,27 @@ class Database:
     def list_reports(self, project_id: int) -> list[dict]:
         with self.connect() as db:
             return [dict(row) for row in db.execute(
-                """SELECT p.*,r.status,r.started_at,r.finished_at,r.summary_json
+                """SELECT p.*,r.label AS report_name,r.status,r.started_at,r.finished_at,r.summary_json
                    FROM reports p JOIN test_runs r ON r.id=p.run_id
                    WHERE r.project_id=? ORDER BY p.id DESC""", (project_id,)
             )]
+
+    def legacy_browser_report_kinds(self, project_id: int, run_id: int | None = None) -> dict[int, str]:
+        scope = "AND r.id=?" if run_id is not None else ""
+        values = (project_id, run_id) if run_id is not None else (project_id,)
+        with self.connect() as db:
+            checks = db.execute(f"""
+                SELECT r.id, MAX(json_type(step.value,'$.visual_key')='text') AS visual,
+                       MAX(json_type(step.value,'$.issues')='array') AS accessibility
+                FROM test_runs r JOIN test_results result ON result.run_id=r.id
+                JOIN json_each(result.result_json, '$.steps') step
+                WHERE r.project_id=? {scope} AND json_extract(r.summary_json,'$.domain')='web'
+                  AND json_extract(r.summary_json,'$.report_kind') IS NULL
+                  AND COALESCE(json_extract(r.summary_json,'$.compatibility'), 0)=0 AND step.type='object'
+                GROUP BY r.id
+            """, values)
+            return {row["id"]: "visual" if row["visual"] else "accessibility"
+                    for row in checks if bool(row["visual"]) != bool(row["accessibility"])}
 
     def save_evidence_report(self, project_id: int, report_type: str, html_path: str,
                              json_path: str, summary: dict, route: str = "combined",
@@ -1522,3 +2068,15 @@ class Database:
     def delete_evidence_report(self, report_id: int) -> None:
         with self.connect() as db:
             db.execute("DELETE FROM evidence_reports WHERE id=?", (report_id,))
+
+    def delete_report_records(self, project_id: int, records: list[tuple[str, int]]) -> None:
+        statements = {
+            "api": "DELETE FROM reports WHERE id=? AND run_id IN (SELECT id FROM test_runs WHERE project_id=?)",
+            "workflow": "DELETE FROM workflow_reports WHERE id=? AND workflow_run_id IN (SELECT id FROM workflow_runs WHERE project_id=?)",
+            "evidence": "DELETE FROM evidence_reports WHERE id=? AND project_id=?",
+        }
+        with self.connect() as db:
+            for kind, report_id in records:
+                if kind not in statements:
+                    raise ValueError("未知报告类型")
+                db.execute(statements[kind], (report_id, project_id))

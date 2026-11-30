@@ -12,7 +12,7 @@ from PySide6.QtCore import QByteArray, QEvent, QPoint, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import QColor, QIcon, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QAbstractItemView, QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout,
+    QAbstractItemView, QApplication, QBoxLayout, QButtonGroup, QCheckBox, QComboBox, QDialog, QFrame, QGridLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QPlainTextEdit, QPushButton, QScrollArea,
     QTextBrowser,
     QSizePolicy, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QToolButton,
@@ -101,6 +101,17 @@ class _BelowPopupComboBox(QComboBox):
         if available and anchor.y() + popup_height > available.bottom():
             anchor.setY(self.mapToGlobal(QPoint(0, 0)).y() - popup_height)
         popup.move(anchor)
+
+
+class _RunnerWorkspace(QScrollArea):
+    def __init__(self):
+        super().__init__()
+        self.on_resize = None
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.on_resize is not None:
+            self.on_resize()
 
 
 def _text(value: str, name: str = "", *, wrap: bool = False) -> QLabel:
@@ -498,12 +509,13 @@ def _readable_detail_html(value: str) -> str:
 def _build_results_tab(window) -> QWidget:
     tab = QWidget(); tab.setObjectName("RunnerResultsTab")
     layout = QVBoxLayout(tab); layout.setContentsMargins(0, 12, 0, 0); layout.setSpacing(14)
-    metrics = QHBoxLayout(); metrics.setSpacing(16)
+    metrics = QGridLayout(); metrics.setSpacing(16)
+    metric_cards = []
     window.runner_metrics = {}
     for key, label in (("today", "今日任务"), ("pass_rate", "通过率（7 天）"), ("queued", "执行中 / 排队"), ("latest", "平均耗时")):
         card = _card("RunnerMetricCard"); c = QVBoxLayout(card); c.setContentsMargins(28, 22, 28, 22); c.setSpacing(12)
         c.addWidget(_text(label, "RunnerMetricLabel")); value = _text("--", "RunnerMetricValue"); c.addWidget(value)
-        window.runner_metrics[key] = value; metrics.addWidget(card, 1)
+        window.runner_metrics[key] = value; metric_cards.append(card); metrics.addWidget(card, 0, len(metric_cards) - 1)
     layout.addLayout(metrics)
 
     card = _card("RunnerResultsCard"); body = QVBoxLayout(card); body.setContentsMargins(28, 25, 28, 26); body.setSpacing(16)
@@ -512,7 +524,10 @@ def _build_results_tab(window) -> QWidget:
     refresh.setIcon(_svg("refresh", 17)); refresh.setIconSize(QSize(17, 17))
     _bind_loading(refresh, window.refresh_external_runner_runs, "刷新中…"); head.addWidget(refresh)
     body.addLayout(head)
-    filters = QHBoxLayout(); filters.setSpacing(12)
+    filters = QBoxLayout(QBoxLayout.LeftToRight); filters.setSpacing(12)
+    window.runner_metric_layout = metrics
+    window.runner_metric_cards = metric_cards
+    window.runner_filter_layout = filters
     search = QLineEdit(); search.setPlaceholderText("搜索任务、run_id、工单、套件或环境…"); search.setObjectName("RunnerResultsSearch")
     state = _BelowPopupComboBox()
     for label, value in (("全部状态", ""), ("已通过", "passed"), ("执行中", "running"), ("排队中", "queued"), ("未通过", "failed"), ("执行异常", "error")):
@@ -1089,10 +1104,10 @@ def _restore_runner_draft(window) -> None:
 def modern_external_runner_page(window):
     suites = _catalog_suites(window)
     window._runner_suites = suites
-    shell = QScrollArea(); shell.setObjectName("RunnerWorkspace"); shell.setWidgetResizable(True)
+    shell = _RunnerWorkspace(); shell.setObjectName("RunnerWorkspace"); shell.setWidgetResizable(True)
     window.runner_workspace_shell = shell
-    shell.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff); shell.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-    page = QWidget(); page.setObjectName("RunnerWorkspaceContent"); page.setMinimumWidth(1020)
+    shell.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded); shell.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+    page = QWidget(); page.setObjectName("RunnerWorkspaceContent")
     root = QVBoxLayout(page); root.setContentsMargins(34, 26, 34, 30); root.setSpacing(16)
     shell.setWidget(page)
 
@@ -1125,7 +1140,7 @@ def modern_external_runner_page(window):
     tabs = QTabWidget(); tabs.setObjectName("RunnerCenterTabs"); tabs.setIconSize(QSize(22, 22))
     tabs.setDocumentMode(True); tabs.tabBar().setExpanding(False); tabs.tabBar().setFixedHeight(50)
     root.addWidget(tabs)
-    create = QWidget(); create.setObjectName("RunnerCreateTab"); outer = QHBoxLayout(create); outer.setContentsMargins(0, 12, 0, 0); outer.setSpacing(18)
+    create = QWidget(); create.setObjectName("RunnerCreateTab"); outer = QBoxLayout(QBoxLayout.LeftToRight, create); outer.setContentsMargins(0, 12, 0, 0); outer.setSpacing(18)
     form = _card("RunnerTaskForm"); form.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
     fl = QVBoxLayout(form); fl.setContentsMargins(26, 24, 26, 24); fl.setSpacing(12); fl.setAlignment(Qt.AlignTop)
     fl.addWidget(_heading("task", "任务信息", "为本次执行建立可追溯的任务记录", "JOB / 01"))
@@ -1164,7 +1179,7 @@ def modern_external_runner_page(window):
     window.auto_runner_status = _text("", "RunnerFieldHint"); window.auto_runner_status.setVisible(False); fl.addWidget(window.auto_runner_status)
     fl.addStretch(1)
 
-    preview = _card("RunnerPreviewCard"); preview.setFixedWidth(360); pl = QVBoxLayout(preview); pl.setContentsMargins(26, 24, 26, 24); pl.setSpacing(12)
+    preview = _card("RunnerPreviewCard"); preview.setMaximumWidth(360); pl = QVBoxLayout(preview); pl.setContentsMargins(26, 24, 26, 24); pl.setSpacing(12)
     pl.addWidget(_heading("confirm", "执行确认", "请确认此任务的执行范围与风险策略。")); pl.addWidget(_rule())
     assigned = _card("RunnerAssignedRunner"); al = QHBoxLayout(assigned); al.setContentsMargins(16, 13, 16, 13); al.setSpacing(10)
     al.addWidget(_text("●", "RunnerAssignedDot"), 0, Qt.AlignVCenter); copy = QWidget(); cs = QVBoxLayout(copy); cs.setContentsMargins(0, 0, 0, 0); cs.setSpacing(1); cs.addWidget(_text("ASSIGNED RUNNER", "RunnerAssignedCaption")); cs.addWidget(_text("steelmill-runner", "RunnerAssignedName")); al.addWidget(copy, 1, Qt.AlignVCenter); al.addWidget(_text("v0.1.0", "RunnerAssignedVersion"), 0, Qt.AlignVCenter); pl.addWidget(assigned)
@@ -1188,6 +1203,22 @@ def modern_external_runner_page(window):
     catalog = _build_catalog_tab(window, suites, tabs); window._runner_catalog_tab = catalog
     tabs.addTab(catalog, _svg("catalog"), "测试套件目录")
     window.runner_tabs = tabs
+    def update_create_layout() -> None:
+        narrow = shell.viewport().width() < 900
+        direction = QBoxLayout.TopToBottom if narrow else QBoxLayout.LeftToRight
+        if outer.direction() != direction:
+            outer.setDirection(direction)
+            preview.setMaximumWidth(16777215 if narrow else 360)
+            window.runner_filter_layout.setDirection(direction)
+            columns = 2 if narrow else 4
+            for index, card in enumerate(window.runner_metric_cards):
+                window.runner_metric_layout.removeWidget(card)
+                window.runner_metric_layout.addWidget(card, index // columns, index % columns)
+            for column in range(4):
+                window.runner_metric_layout.setColumnStretch(column, 1 if column < columns else 0)
+
+    shell.on_resize = update_create_layout
+    QTimer.singleShot(0, update_create_layout)
     def toggle_advanced() -> None:
         if tabs.currentIndex() != 0:
             return

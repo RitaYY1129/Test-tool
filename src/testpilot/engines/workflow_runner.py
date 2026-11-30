@@ -13,6 +13,7 @@ from uuid import uuid4
 
 from testpilot.common.security import redact
 from testpilot.engines.assertions import evaluate
+from testpilot.engines.authentication import auth_headers
 from testpilot.engines.http_engine import execute_request
 from testpilot.engines.variables import extract_values, resolve
 from testpilot.engines.runtime_trace import TraceCollector
@@ -88,7 +89,7 @@ class SqliteTestDatabase:
         if write:
             connection = sqlite3.connect(path)
         else:
-            uri = f"file:{path.as_posix()}?mode=ro"
+            uri = path.as_uri() + "?mode=ro"
             connection = sqlite3.connect(uri, uri=True)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
@@ -225,7 +226,7 @@ def run_workflow(workflow: dict, base_url: str, common_headers: dict | None = No
         try:
             kind = step.get("kind", "http")
             if kind == "http":
-                result.update(_run_http_step_with_poll(step, base_url, common_headers or {}, runtime, deadline))
+                result.update(_run_http_step_with_poll(step, base_url, common_headers or {}, runtime, deadline, trace=trace))
             elif kind == "db_assertion":
                 if not database:
                     raise WorkflowError("数据库断言需要配置测试数据库")
@@ -246,7 +247,7 @@ def run_workflow(workflow: dict, base_url: str, common_headers: dict | None = No
                 if step.get("compensation"):
                     compensations.append(step["compensation"])
             elif kind == "side_effect_check":
-                result.update(_run_http_step(step, base_url, common_headers or {}, runtime, side_effect=True))
+                result.update(_run_http_step(step, base_url, common_headers or {}, runtime, side_effect=True, trace=trace))
             elif kind == "file_assertion":
                 if not file_observer:
                     raise WorkflowError("文件副作用断言需要配置测试目录观测器")
@@ -392,9 +393,13 @@ def _attach_database_runtime_evidence(workflow: dict, before: dict, after: dict,
                 }
 
 
-def _run_http_step(step: dict, base_url: str, common_headers: dict, variables: dict, side_effect: bool = False) -> dict:
+def _run_http_step(step: dict, base_url: str, common_headers: dict, variables: dict, side_effect: bool = False,
+                   *, trace: TraceCollector | None = None) -> dict:
     request = resolve(step.get("request") or {}, variables)
-    headers = {**common_headers, **(request.get("headers") or {})}
+    headers = auth_headers({**common_headers, **(request.get("headers") or {})}, variables,
+                           disabled=bool(request.get("disable_auth")))
+    if trace is not None:
+        headers = trace.http_headers(headers, str(step.get("name") or request["method"]))
     response = execute_request(
         request["method"], base_url, request["path"], headers,
         request.get("body"), request.get("query"), request.get("content_type", "application/json"),
@@ -415,11 +420,11 @@ def _run_http_step(step: dict, base_url: str, common_headers: dict, variables: d
 
 
 def _run_http_step_with_poll(step: dict, base_url: str, common_headers: dict, variables: dict,
-                             workflow_deadline: float | None) -> dict:
+                             workflow_deadline: float | None, *, trace: TraceCollector | None = None) -> dict:
     """Repeat a read HTTP step until its declarative assertions pass or expire."""
     poll = step.get("poll_until")
     if not poll:
-        return _run_http_step(step, base_url, common_headers, variables)
+        return _run_http_step(step, base_url, common_headers, variables, trace=trace)
     timeout = float(poll.get("timeout_seconds", 30))
     interval = float(poll.get("interval_seconds", 1))
     expires = time.perf_counter() + timeout
@@ -431,7 +436,7 @@ def _run_http_step_with_poll(step: dict, base_url: str, common_headers: dict, va
         attempts += 1
         attempt = dict(step)
         attempt["assertions"] = poll.get("assertions", step.get("assertions", []))
-        last_result = _run_http_step(attempt, base_url, common_headers, variables)
+        last_result = _run_http_step(attempt, base_url, common_headers, variables, trace=trace)
         if last_result.get("status") == "passed":
             return {**last_result, "poll_attempts": attempts}
         remaining = expires - time.perf_counter()

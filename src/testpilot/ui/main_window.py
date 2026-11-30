@@ -6,31 +6,32 @@ import json
 import os
 import shutil
 import subprocess
-from datetime import datetime, timedelta
+import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 from urllib.parse import parse_qsl, urlencode, urlparse
 
-from PySide6.QtCore import QByteArray, Qt, QProcess, QProcessEnvironment, QSize, QPoint, QObject, QRunnable, QThreadPool, Signal, Slot, QUrl, QTimer
+from PySide6.QtCore import QByteArray, QEvent, Qt, QProcess, QProcessEnvironment, QRect, QRectF, QSize, QPoint, QObject, QRunnable, QSettings, QThreadPool, Signal, Slot, QUrl, QTimer
 from PySide6.QtGui import QDesktopServices, QIcon, QPainter, QPixmap, QKeySequence, QShortcut, QPen, QColor, QPalette, QBrush
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFormLayout, QFrame, QGridLayout, QHBoxLayout, QHeaderView,
-    QApplication, QAbstractItemView, QDialog, QDialogButtonBox, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
+    QApplication, QAbstractButton, QAbstractItemView, QAbstractScrollArea, QDialog, QDialogButtonBox, QInputDialog, QLabel, QLineEdit, QMainWindow, QMessageBox,
     QPushButton, QSplitter, QTreeWidget, QTreeWidgetItem,
-    QProgressBar, QScrollArea, QSpinBox, QStackedWidget, QStyle, QTabWidget, QTableWidget, QTableWidgetItem, QMenu,
+    QProgressBar, QScrollArea, QSpinBox, QStackedWidget, QStyle, QTabBar, QTabWidget, QTableWidget, QTableWidgetItem, QMenu,
     QTextEdit, QToolButton, QVBoxLayout, QWidget, QStyleOptionButton, QStyleOptionViewItem, QStyledItemDelegate, QSizePolicy, QRadioButton,
 )
 
 from testpilot.engines.http_engine import execute_request
+from testpilot.engines.authentication import AuthenticatedClient, detect_login
+from testpilot.engines.data_templates import bind_request_data, list_data_templates, prepare_data_rows, save_data_templates
 from testpilot.cases.generator import generate_cases, generate_plan
 from testpilot.engines.batch_runner import run_cases
-from testpilot.engines.workflow_runner import SqliteTestDatabase, run_workflow
+from testpilot.engines.workflow_execution import execute_saved_workflow
 from testpilot.engines.ai_dialogue import ControlledDialogue
 from testpilot.engines.database_observer import inspect_sqlite_database
-from testpilot.engines.database_adapters import create_database_adapter
-from testpilot.engines.runtime_trace import TraceCollector
 from testpilot.engines.external_runner import (
     complete_external_run, queue_external_run, validate_local_runner_artifacts,
     write_runner_error_evidence,
@@ -41,6 +42,8 @@ from testpilot.engines.replay_package import export_replay_package
 from testpilot.domain.flow import build_flow_model, validate_flow_model
 from testpilot.domain.process_script import build_process_script, evaluate_process_script, validate_process_script
 from testpilot.parsers.completeness_checker import check_completeness
+from testpilot.ui.theme import UI_SCALE_STEP, apply_theme, normalize_ui_scale
+from testpilot.ui.case_workspace import CASE_SCENARIOS, CaseResultDialog, CaseStatusIcon, build_case_page, case_group_icon
 from testpilot.parsers.openapi_parser import OpenApiParser, OpenApiParseError
 from testpilot.parsers.postman_parser import PostmanParser
 from testpilot.parsers.curl_parser import parse_curl
@@ -50,8 +53,7 @@ from testpilot.parsers.document_parser import DocumentParser
 from testpilot.parsers.apifox_parser import ApifoxParser
 from testpilot.parsers.postman_parser import parse_postman_environment
 from testpilot.reports.generator import generate_report
-from testpilot.engines.workflow_report import generate_workflow_report
-from testpilot.common.security import SecretStore, split_sensitive
+from testpilot.common.security import SecretStore, redact, split_sensitive
 from testpilot.cases.schema import TEST_GENERATION_SCHEMA, validate_generation
 from testpilot.model_providers.openai_compatible import OpenAICompatibleProvider
 from testpilot.model_providers.codex_cli import CodexCliProvider, find_codex
@@ -59,6 +61,8 @@ from testpilot.model_providers.ollama import OllamaProvider
 from testpilot.model_providers.resilience import AIRequestCancelled
 from testpilot.parsers.difference_checker import compare_documents
 from testpilot.domain.api import ApiDocument, ApiEndpoint, ApiParameter
+
+WORKBENCH_PAGE = 5
 
 
 class BlueCheckBox(QCheckBox):
@@ -88,6 +92,41 @@ class BlueCheckBox(QCheckBox):
         painter.end()
 
 
+class BlueItemCheckDelegate(QStyledItemDelegate):
+    """让表格和树中的勾选项与普通复选框使用相同的蓝色样式。"""
+
+    def paint(self, painter, option, index):  # noqa: N802 - Qt callback name
+        super().paint(painter, option, index)
+        state = index.data(Qt.CheckStateRole)
+        if state is None:
+            return
+
+        styled = QStyleOptionViewItem(option)
+        self.initStyleOption(styled, index)
+        widget = option.widget
+        style = widget.style() if widget else QApplication.style()
+        rect = style.subElementRect(QStyle.SE_ItemViewItemCheckIndicator, styled, widget)
+        if not rect.isValid():
+            return
+
+        checked = Qt.CheckState(state) == Qt.Checked
+        enabled = bool(option.state & QStyle.State_Enabled)
+        border = QColor("#1677e8" if checked else "#a9bfd9") if enabled else QColor("#c9d4e0")
+        painter.save()
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.setPen(QPen(border, 1))
+        painter.setBrush(border if checked else QColor("#ffffff"))
+        painter.drawRoundedRect(QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5), 3, 3)
+        if checked:
+            painter.setPen(QPen(QColor("#ffffff"), 2, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+            x, y, width, height = rect.x(), rect.y(), rect.width(), rect.height()
+            painter.drawLine(QPoint(x + width * 3 // 15, y + height * 8 // 15),
+                             QPoint(x + width * 6 // 15, y + height * 11 // 15))
+            painter.drawLine(QPoint(x + width * 6 // 15, y + height * 11 // 15),
+                             QPoint(x + width * 12 // 15, y + height * 4 // 15))
+        painter.restore()
+
+
 class HttpMethodItemDelegate(QStyledItemDelegate):
     """Keeps every HTTP method option coloured even when the combo has a style sheet."""
 
@@ -114,14 +153,41 @@ class BelowPopupComboBox(QComboBox):
         popup = self.view().window()
         if popup is None:
             return
-        popup.setMinimumWidth(max(popup.minimumWidth(), self.width()))
-        anchor = self.mapToGlobal(QPoint(0, self.height()))
+        if self.objectName() != "CaseModuleFilter":
+            popup.setMinimumWidth(max(popup.minimumWidth(), self.width()))
+            anchor = self.mapToGlobal(QPoint(0, self.height()))
+            screen = self.screen()
+            available = screen.availableGeometry() if screen else None
+            popup_height = popup.height() or popup.sizeHint().height()
+            if available and anchor.y() + popup_height > available.bottom():
+                anchor.setY(self.mapToGlobal(QPoint(0, 0)).y() - popup_height)
+            popup.move(anchor)
+            return
+        host = self.window()
+        available = QRect(host.mapToGlobal(QPoint(0, 0)), host.size())
         screen = self.screen()
-        available = screen.availableGeometry() if screen else None
-        popup_height = popup.height() or popup.sizeHint().height()
-        if available and anchor.y() + popup_height > available.bottom():
-            anchor.setY(self.mapToGlobal(QPoint(0, 0)).y() - popup_height)
-        popup.move(anchor)
+        if screen:
+            available = available.intersected(screen.availableGeometry())
+        if available.isEmpty():
+            return
+        margin = 8
+        top = self.mapToGlobal(QPoint(0, 0))
+        bottom = self.mapToGlobal(QPoint(0, self.height()))
+        below = max(0, available.bottom() - bottom.y() - margin)
+        above = max(0, top.y() - available.top() - margin)
+        row_height = max(26, self.view().sizeHintForRow(0))
+        desired = min(popup.height(), max(1, min(self.count(), 8)) * row_height + 28)
+        place_below = below >= desired or below >= above
+        height = min(desired, below if place_below else above)
+        text_width = max((self.view().fontMetrics().horizontalAdvance(self.itemText(index))
+                          for index in range(self.count())), default=0)
+        width = min(max(self.width(), text_width + 44), max(1, available.width() - margin * 2))
+        popup.setMinimumSize(0, 0)
+        popup.setMaximumSize(available.width() - margin * 2, max(1, height))
+        popup.resize(width, max(1, height))
+        x = max(available.left() + margin, min(top.x(), available.right() - width - margin))
+        y = bottom.y() if place_below else top.y() - height
+        popup.move(x, y)
 
 
 class EndpointTreeDelegate(QStyledItemDelegate):
@@ -452,6 +518,69 @@ class _CaseRunWorker(QRunnable):
             self.signals.failed.emit(exc)
 
 
+class _EnvironmentValidationSignals(QObject):
+    completed = Signal(object)
+
+
+class _EnvironmentValidationWorker(QRunnable):
+    def __init__(self, base_url: str):
+        super().__init__()
+        self.base_url = base_url
+        self.signals = _EnvironmentValidationSignals()
+        self.setAutoDelete(False)
+
+    @Slot()
+    def run(self):
+        try:
+            result = execute_request("HEAD", self.base_url, "/", {}, None)
+        except Exception as exc:
+            result = exc
+        self.signals.completed.emit(result)
+
+
+class _ButtonLoadingOverlay(QFrame):
+    def __init__(self, button: QAbstractButton):
+        super().__init__(button)
+        self.setObjectName("ButtonLoadingOverlay")
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+        self._angle = 0
+        self._spin_timer = QTimer(self)
+        self._spin_timer.setInterval(70)
+        self._spin_timer.timeout.connect(self._rotate)
+        self._hide_timer = QTimer(self)
+        self._hide_timer.setObjectName("ButtonLoadingTimer")
+        self._hide_timer.setSingleShot(True)
+        self._hide_timer.timeout.connect(self.hide)
+
+    def _rotate(self):
+        self._angle = (self._angle + 24) % 360
+        self.update()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        self._spin_timer.start()
+
+    def hideEvent(self, event):
+        self._spin_timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        button = self.parentWidget()
+        dark = button.objectName() in {"NavItem", "MenuHeader"} and not button.isChecked()
+        track = QColor(255, 255, 255, 74) if dark else QColor("#d7e7f9")
+        accent = QColor("#87c7ff") if dark else QColor("#2879d9")
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        compact = self.width() <= 12
+        inset = 2 if compact else 3
+        ring = QRectF(self.rect()).adjusted(inset, inset, -inset, -inset)
+        painter.setPen(QPen(track, 1.4 if compact else 2))
+        painter.drawEllipse(ring)
+        painter.setPen(QPen(accent, 1.6 if compact else 2.5, Qt.SolidLine, Qt.RoundCap))
+        painter.drawArc(ring, (90 - self._angle) * 16, 250 * 16)
+        painter.end()
+
+
 class MainWindow(QMainWindow):
     def __init__(self, database):
         super().__init__()
@@ -465,17 +594,74 @@ class MainWindow(QMainWindow):
         self._ai_cancel_event = None
         self._ai_request_id = 0
         self._case_run_worker = None
+        self._environment_validation_worker = None
         self._case_run_id = None
         self._case_run_cases = []
         self._case_run_completed = 0
+        self._case_result_row_maps = {}
         self._last_failed_case_ids = []
         self._external_runner_processes: dict[int, QProcess] = {}
         self._external_runner_timeouts: dict[int, QTimer] = {}
         self._external_runner_timed_out: set[int] = set()
-        self.setWindowTitle("TestPilot AI · 第一阶段")
-        self.resize(1280, 780)
+        self.setWindowTitle("TestPilot AI")
+        self.setMinimumSize(820, 560)
+        screen = QApplication.primaryScreen()
+        available = screen.availableGeometry() if screen else None
+        self.resize(min(1280, available.width()) if available else 1280,
+                    min(780, available.height()) if available else 780)
         self._build()
         self.refresh_projects()
+
+    @staticmethod
+    def style_checkable_view(view: QAbstractItemView) -> None:
+        view.setItemDelegate(BlueItemCheckDelegate(view))
+
+    def _confirm_action(self, title: str, message: str) -> bool:
+        destructive = title.startswith("删除")
+        dialog = QDialog(self)
+        dialog.setObjectName("ActionConfirmDialog")
+        dialog.setWindowTitle("TestPilot AI")
+        dialog.setModal(True)
+        dialog.setMinimumWidth(440)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(24, 22, 24, 20)
+        layout.setSpacing(17)
+        heading = QHBoxLayout()
+        heading.setSpacing(12)
+        symbol = QLabel("!" if destructive else "?")
+        symbol.setObjectName("ActionConfirmSymbol")
+        symbol.setProperty("destructive", destructive)
+        symbol.setAlignment(Qt.AlignCenter)
+        symbol.setFixedSize(38, 38)
+        heading.addWidget(symbol)
+        title_label = QLabel(title)
+        title_label.setObjectName("ActionConfirmTitle")
+        heading.addWidget(title_label, 1)
+        layout.addLayout(heading)
+        description = QLabel(message)
+        description.setObjectName("ActionConfirmDescription")
+        description.setWordWrap(True)
+        description.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        layout.addWidget(description)
+        divider = QFrame()
+        divider.setObjectName("ActionConfirmDivider")
+        divider.setFixedHeight(1)
+        layout.addWidget(divider)
+        buttons = QHBoxLayout()
+        buttons.addStretch()
+        cancel = QPushButton("取消")
+        cancel.setObjectName("ActionConfirmCancel")
+        confirm = QPushButton("确认删除" if destructive else "继续")
+        confirm.setObjectName("ActionConfirmPrimary")
+        confirm.setProperty("destructive", destructive)
+        cancel.setDefault(destructive)
+        confirm.setDefault(not destructive)
+        cancel.clicked.connect(dialog.reject)
+        confirm.clicked.connect(dialog.accept)
+        buttons.addWidget(cancel)
+        buttons.addWidget(confirm)
+        layout.addLayout(buttons)
+        return dialog.exec() == QDialog.Accepted
 
     def _build(self):
         root = QWidget()
@@ -504,7 +690,7 @@ class MainWindow(QMainWindow):
         brand_row.addWidget(self.brand_mark)
         brand_row.addWidget(self.brand)
         brand_row.addStretch()
-        self.brand_sub = QLabel("测试管理系统")
+        self.brand_sub = QLabel("接口测试工作台")
         self.brand_sub.setObjectName("BrandSub")
         self.menu_container = QWidget()
         self.menu_container.setObjectName("MenuContainer")
@@ -520,32 +706,26 @@ class MainWindow(QMainWindow):
         self._nav_buttons = {}
         self._menu_groups = []
         self._primary_headers = []
-        self._route_headers = []
-        self._active_route = "路线 A：外部工程测试"
         self._sidebar_icon_cache = {}
-        self._add_sidebar_entry("首页", 0, QStyle.SP_DirHomeIcon)
-        self._add_nested_sidebar_group("接口测试", QStyle.SP_ComputerIcon, [
-            ("基础配置", QStyle.SP_FileDialogInfoView, [
-                ("项目管理", 0, QStyle.SP_DirIcon),
-                ("环境校验", 2, QStyle.SP_DriveNetIcon),
-            ]),
-            ("路线 A：外部工程测试", QStyle.SP_FileDialogContentsView, [
-                ("外部 Runner", 9, QStyle.SP_MediaPlay),
-            ]),
-            ("路线 B：接口资产测试", QStyle.SP_FileDialogContentsView, [
-                ("接口资产", 1, QStyle.SP_FileDialogDetailedView),
-                ("测试用例与执行", 3, QStyle.SP_MediaPlay),
-                ("业务流程与执行", 7, QStyle.SP_FileDialogInfoView),
-            ]),
-        ], direct_entries=[
-            ("接口测试报告", 4, QStyle.SP_FileDialogInfoView),
+        self._add_sidebar_entry("工作台", WORKBENCH_PAGE, QStyle.SP_DirHomeIcon)
+        self._add_sidebar_group("接口测试", QStyle.SP_ComputerIcon, [
+            ("项目管理", 0, QStyle.SP_DirIcon),
+            ("环境与鉴权", 2, QStyle.SP_DriveNetIcon),
+            ("接口调试", 1, QStyle.SP_FileDialogDetailedView),
+            ("用例与回归", 3, QStyle.SP_MediaPlay),
+            ("业务流程", 7, QStyle.SP_FileDialogInfoView),
         ])
-        self._add_sidebar_group("系统配置", QStyle.SP_FileDialogInfoView, [
-            ("AI 写作中心", 8, QStyle.SP_MessageBoxInformation, lambda: self._activate_ai_hub_tab(0)),
+        self._add_sidebar_group("UI 自动化", QStyle.SP_ComputerIcon, [
+            ("项目管理", 10, QStyle.SP_DirIcon),
+            ("模块管理", 11, QStyle.SP_DirIcon),
+            ("执行任务", 14, QStyle.SP_MediaPlay),
         ])
-        self._add_sidebar_entry("能力中心", 5, QStyle.SP_FileDialogListView)
+        self._add_sidebar_group("扩展工具", QStyle.SP_FileDialogInfoView, [
+            ("外部 Runner", 9, QStyle.SP_MediaPlay),
+            ("AI 协作", 8, QStyle.SP_MessageBoxInformation, lambda: self._activate_ai_hub_tab(0)),
+        ])
         self.menu_layout.addStretch()
-        sidebar.setFixedWidth(208)
+        sidebar.setFixedWidth(round(208 * normalize_ui_scale(QApplication.instance().property("testpilotUiScale"))))
         sidebar_layout.addLayout(brand_row)
         sidebar_layout.addWidget(self.brand_sub)
         sidebar_layout.addWidget(self.menu_scroll, 1)
@@ -560,13 +740,11 @@ class MainWindow(QMainWindow):
         self.top_menu_toggle = QToolButton(); self.top_menu_toggle.setObjectName("TopMenuToggle")
         self.top_menu_toggle.setIcon(self._sidebar_icon("menu")); self.top_menu_toggle.setIconSize(QSize(18, 18)); self.top_menu_toggle.setToolTip("收缩/展开侧边栏")
         self.top_menu_toggle.clicked.connect(self.toggle_sidebar)
-        self.breadcrumb = QLabel("首页  /  项目中心"); self.breadcrumb.setObjectName("Breadcrumb")
-        self.header_status = QLabel("●  本地工作台"); self.header_status.setObjectName("HeaderStatus")
-        self.header_avatar = QLabel("TP"); self.header_avatar.setObjectName("HeaderAvatar")
+        self.breadcrumb = QLabel("工作台"); self.breadcrumb.setObjectName("Breadcrumb")
         self.quick_ai_button = QPushButton("AI 助手"); self.quick_ai_button.setObjectName("QuickAIButton")
         self.quick_ai_button.setToolTip("打开 AI 辅助侧栏（Ctrl+K）"); self.quick_ai_button.clicked.connect(self.toggle_ai_assistant)
         topbar_layout.addWidget(self.top_menu_toggle); topbar_layout.addWidget(self.breadcrumb)
-        topbar_layout.addStretch(); topbar_layout.addWidget(self.quick_ai_button); topbar_layout.addWidget(self.header_status); topbar_layout.addWidget(self.header_avatar)
+        topbar_layout.addStretch(); topbar_layout.addWidget(self.quick_ai_button)
         self.pages = QStackedWidget()
         self.pages.setObjectName("ContentStack")
         self.pages.addWidget(self._project_page())
@@ -574,12 +752,21 @@ class MainWindow(QMainWindow):
         self.pages.addWidget(self._request_page())
         self.pages.addWidget(self._cases_page())
         self.pages.addWidget(self._reports_page())
-        self.pages.addWidget(self._capability_page())
+        self.pages.addWidget(self._workbench_page())
+        self.pages.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Ignored)
         self.pages.addWidget(QWidget())  # Page 6 is retained for saved navigation compatibility.
         self.pages.addWidget(self._workflow_page())
         self.pages.addWidget(self._ai_hub_page())
         self.pages.addWidget(self._external_runner_page())
-        self._activate_page(0)
+        self.ui_automation_page = QWidget()
+        self.ui_automation_page.setObjectName("UIAutomationPage")
+        ui_automation_layout = QVBoxLayout(self.ui_automation_page)
+        ui_automation_layout.setContentsMargins(0, 0, 0, 0)
+        self.pages.addWidget(self.ui_automation_page)
+        self.ui_automation_workspace = None
+        # 首次嵌入 WebEngine 会改变窗口的渲染类型，必须在主窗口显示前创建。
+        self._ensure_ui_automation_workspace()
+        self._activate_page(WORKBENCH_PAGE)
         self.quick_ai_panel = self._quick_ai_sidebar()
         body = QWidget(); body.setObjectName("WorkspaceBody")
         body_layout = QHBoxLayout(body); body_layout.setContentsMargins(0, 0, 0, 0); body_layout.setSpacing(0)
@@ -589,20 +776,156 @@ class MainWindow(QMainWindow):
         layout.addWidget(sidebar)
         layout.addWidget(content_shell, 1)
         self.setCentralWidget(root)
-        self._optimize_scrolling()
+        self._initialize_ui()
         self.statusBar().showMessage("就绪")
         self._sidebar_collapsed = False
         self.ai_shortcut = QShortcut(QKeySequence("Ctrl+K"), self)
         self.ai_shortcut.activated.connect(self.toggle_ai_assistant)
 
-    def _optimize_scrolling(self) -> None:
-        """Use pixel scrolling and bounded repaint steps for dense desktop pages."""
+    def _initialize_ui(self) -> None:
+        """Initialize zoom controls and pixel scrolling for desktop pages."""
+        self.zoom_out_button = QToolButton()
+        self.zoom_out_button.setText("−")
+        self.zoom_out_button.setToolTip("缩小界面（Ctrl+-）")
+        self.zoom_out_button.clicked.connect(lambda: self.change_ui_scale(-UI_SCALE_STEP))
+        self.zoom_reset_button = QToolButton()
+        self.zoom_reset_button.setToolTip("恢复 100%（Ctrl+0）")
+        self.zoom_reset_button.clicked.connect(lambda: self.change_ui_scale(reset=True))
+        self.zoom_in_button = QToolButton()
+        self.zoom_in_button.setText("+")
+        self.zoom_in_button.setToolTip("放大界面（Ctrl+=）")
+        self.zoom_in_button.clicked.connect(lambda: self.change_ui_scale(UI_SCALE_STEP))
+        self.click_feedback_bar = QProgressBar()
+        self.click_feedback_bar.setRange(0, 0)
+        self.click_feedback_bar.setTextVisible(False)
+        self.click_feedback_bar.setFixedSize(64, 10)
+        self.statusBar().addPermanentWidget(self.click_feedback_bar)
+        self.click_feedback_bar.hide()
+        self._click_feedback_timer = QTimer(self)
+        self._click_feedback_message = ""
+        self._click_feedback_timer.setSingleShot(True)
+        self._click_feedback_timer.timeout.connect(self._finish_click_feedback)
+        QApplication.instance().installEventFilter(self)
+        for control in (self.zoom_out_button, self.zoom_reset_button, self.zoom_in_button):
+            self.statusBar().addPermanentWidget(control)
+        self._update_zoom_label()
         for view in self.findChildren(QAbstractItemView):
             view.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
             view.setHorizontalScrollMode(QAbstractItemView.ScrollPerPixel)
             view.verticalScrollBar().setSingleStep(24)
-        for area in self.findChildren(QScrollArea):
+        for area in self.findChildren(QAbstractScrollArea):
             area.verticalScrollBar().setSingleStep(28)
+            if area not in (self.report_table, self.menu_scroll, self.workbench_scroll, self.pages.widget(2)):
+                area.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.zoom_out_shortcut = QShortcut(QKeySequence("Ctrl+-"), self)
+        self.zoom_out_shortcut.activated.connect(lambda: self.change_ui_scale(-UI_SCALE_STEP))
+        self.zoom_in_shortcut = QShortcut(QKeySequence("Ctrl+="), self)
+        self.zoom_in_shortcut.activated.connect(lambda: self.change_ui_scale(UI_SCALE_STEP))
+        self.zoom_reset_shortcut = QShortcut(QKeySequence("Ctrl+0"), self)
+        self.zoom_reset_shortcut.activated.connect(lambda: self.change_ui_scale(reset=True))
+
+    def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Show and isinstance(watched, QAbstractScrollArea)
+                and watched.window().objectName() != "CaseResultDialog"
+                and watched not in (self.report_table, self.menu_scroll, self.workbench_scroll, self.pages.widget(2))):
+            watched.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        if event.type() == QEvent.Resize and isinstance(watched, (QPushButton, QToolButton)):
+            overlay = watched.findChild(QFrame, "ButtonLoadingOverlay")
+            if overlay is not None and overlay.isVisible():
+                self._position_button_feedback(watched, overlay)
+            return super().eventFilter(watched, event)
+        if event.type() not in (QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.KeyPress):
+            return super().eventFilter(watched, event)
+        if not isinstance(watched, (QPushButton, QToolButton, QTabBar)):
+            return super().eventFilter(watched, event)
+        if isinstance(watched, (QPushButton, QToolButton)) and watched.objectName() in {"NavItem", "MenuHeader"}:
+            return super().eventFilter(watched, event)
+        if isinstance(watched, QWidget) and self.isAncestorOf(watched):
+            label = ""
+            if isinstance(watched, (QPushButton, QToolButton)) and watched.isEnabled():
+                overlay = watched.findChild(QFrame, "ButtonLoadingOverlay")
+                if overlay is not None and overlay.isVisible() and event.type() in (
+                    QEvent.MouseButtonPress, QEvent.MouseButtonRelease, QEvent.KeyPress,
+                ):
+                    return True
+                if event.type() == QEvent.MouseButtonRelease:
+                    if event.button() == Qt.LeftButton and watched.rect().contains(event.position().toPoint()):
+                        label = watched.text().strip() or watched.toolTip().strip() or "操作"
+                elif event.type() == QEvent.KeyPress and event.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter):
+                    label = watched.text().strip() or watched.toolTip().strip() or "操作"
+                if label:
+                    self._show_button_feedback(watched, label)
+            elif isinstance(watched, QTabBar) and event.type() == QEvent.MouseButtonRelease:
+                index = watched.tabAt(event.position().toPoint())
+                if index >= 0 and watched.isTabEnabled(index):
+                    label = watched.tabText(index)
+            if label:
+                self._show_click_feedback(label)
+        return super().eventFilter(watched, event)
+
+    def _show_button_feedback(self, button: QAbstractButton, label: str) -> None:
+        overlay = button.findChild(_ButtonLoadingOverlay, "ButtonLoadingOverlay")
+        if overlay is None:
+            overlay = _ButtonLoadingOverlay(button)
+        overlay.setAccessibleName(
+            "保存中…" if "保存" in label else "校验中…" if "校验" in label else "处理中…"
+        )
+        self._position_button_feedback(button, overlay)
+        overlay.raise_()
+        overlay.show()
+        overlay.repaint()
+        overlay.findChild(QTimer, "ButtonLoadingTimer").start(900)
+
+    @staticmethod
+    def _position_button_feedback(button: QAbstractButton, overlay: QFrame) -> None:
+        text_width = button.fontMetrics().horizontalAdvance(button.text())
+        if not button.icon().isNull():
+            text_width += button.iconSize().width() + 4
+        right_space = max(0, (button.width() - text_width) // 2)
+        if right_space >= 11:
+            size = min(18, right_space - 3, max(8, button.height() - 8))
+            x = button.width() - right_space + 1
+            y = (button.height() - size) // 2
+        else:
+            size = 8
+            x, y = max(0, button.width() - size - 2), 2
+        overlay.setGeometry(x, y, size, size)
+
+    def _show_click_feedback(self, label: str) -> None:
+        self._click_feedback_message = f"正在处理：{label[:24]}…"
+        self.statusBar().showMessage(self._click_feedback_message)
+        self.click_feedback_bar.show()
+        self.click_feedback_bar.repaint()
+        self.statusBar().repaint()
+        self._click_feedback_timer.start(900)
+
+    def _finish_click_feedback(self) -> None:
+        if self._ai_busy or self._case_run_worker or self._environment_validation_worker or self._external_runner_processes:
+            return
+        self.click_feedback_bar.hide()
+        if self.statusBar().currentMessage() == self._click_feedback_message:
+            self.statusBar().clearMessage()
+
+    def _refresh_activity_indicator(self) -> None:
+        if self._ai_busy or self._case_run_worker or self._environment_validation_worker or self._external_runner_processes or self._click_feedback_timer.isActive():
+            self.click_feedback_bar.show()
+        else:
+            self._finish_click_feedback()
+
+    def _update_zoom_label(self) -> None:
+        scale = normalize_ui_scale(QApplication.instance().property("testpilotUiScale"))
+        self.zoom_reset_button.setText(f"{scale:.0%}")
+
+    def change_ui_scale(self, delta: float = 0.0, *, reset: bool = False) -> None:
+        app = QApplication.instance()
+        current = normalize_ui_scale(app.property("testpilotUiScale"))
+        scale = apply_theme(app, 1.0 if reset else current + delta)
+        QSettings("TestPilot", "TestPilot AI").setValue("ui/scale", scale)
+        self.sidebar.setFixedWidth(round((58 if self._sidebar_collapsed else 208) * scale))
+        self.quick_ai_panel.setFixedWidth(round(380 * scale))
+        self._update_zoom_label()
+        self.statusBar().showMessage(f"界面缩放：{scale:.0%}", 2500)
+
 
     def _add_sidebar_entry(self, text, page_index, item_icon):
         button = QPushButton(f"  {text}")
@@ -663,101 +986,17 @@ class MainWindow(QMainWindow):
         self._menu_groups.append((header, submenu))
         self._primary_headers.append(header)
 
-    def _add_nested_sidebar_group(self, title, icon, routes, direct_entries=None):
-        group = QWidget()
-        group.setObjectName("MenuGroup")
-        group_layout = QVBoxLayout(group)
-        group_layout.setContentsMargins(0, 0, 0, 0)
-        group_layout.setSpacing(2)
-        header = QToolButton()
-        header.setObjectName("MenuHeader")
-        header.setCheckable(True)
-        header.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-        header.setIcon(self._sidebar_icon(title))
-        header.setIconSize(QSize(18, 18))
-        header.setText(f"  {title}")
-        header.setProperty("menuText", title)
-        header.setProperty("expanded", True)
-        header.setProperty("active", False)
-        submenu = QWidget(); submenu.setObjectName("Submenu")
-        submenu_layout = QVBoxLayout(submenu)
-        submenu_layout.setContentsMargins(0, 2, 0, 0)
-        submenu_layout.setSpacing(2)
-        for route_title, route_icon, entries in routes:
-            route_header = QToolButton()
-            route_header.setObjectName("RouteHeader")
-            route_header.setToolButtonStyle(Qt.ToolButtonTextBesideIcon)
-            route_header.setText(f"  {route_title}")
-            route_header.setProperty("menuText", route_title)
-            route_header.setProperty("expanded", True)
-            route_header.setIcon(self._sidebar_icon(route_title))
-            route_header.setIconSize(QSize(18, 18))
-            route_panel = QWidget(); route_panel.setObjectName("RouteSubmenu")
-            route_layout = QVBoxLayout(route_panel)
-            route_layout.setContentsMargins(8, 0, 0, 4)
-            route_layout.setSpacing(2)
-            for text, page_index, item_icon in entries:
-                icon_label = f"{route_title}/{text}"
-                button = QPushButton(f"  {text}")
-                button.setObjectName("NavItem")
-                button.setCheckable(True)
-                button.setProperty("depth", "third")
-                button.setProperty("route", route_title)
-                button.setIcon(self._sidebar_icon(icon_label))
-                button.setIconSize(QSize(17, 17))
-                button.setProperty("menuText", text)
-                button.setProperty("iconLabel", icon_label)
-                button.setToolTip(text)
-                button.clicked.connect(
-                    lambda checked=False, index=page_index, route=route_title, control=header: self._activate_primary_route(index, route, control)
-                )
-                route_layout.addWidget(button)
-                self._nav_buttons.setdefault(page_index, []).append(button)
-            route_header.clicked.connect(
-                lambda checked=False, panel=route_panel, control=route_header: self._toggle_menu_group(panel, control)
-            )
-            submenu_layout.addWidget(route_header); submenu_layout.addWidget(route_panel)
-            self._route_headers.append(route_header)
-        for text, page_index, item_icon in direct_entries or []:
-            button = QPushButton(f"  {text}")
-            button.setObjectName("NavItem")
-            button.setCheckable(True)
-            button.setProperty("depth", "second")
-            button.setIcon(self._sidebar_icon(text))
-            button.setIconSize(QSize(18, 18))
-            button.setProperty("menuText", text)
-            button.setProperty("iconLabel", text)
-            button.setToolTip(text)
-            button.clicked.connect(lambda checked=False, index=page_index, control=header: self._activate_primary_child(index, control))
-            submenu_layout.addWidget(button)
-            self._nav_buttons.setdefault(page_index, []).append(button)
-        header.clicked.connect(lambda checked=False, panel=submenu, control=header: self._toggle_primary_group(panel, control))
-        group_layout.addWidget(header); group_layout.addWidget(submenu)
-        self.menu_layout.addWidget(group)
-        self._menu_groups.append((header, submenu))
-        self._primary_headers.append(header)
-
     def _sidebar_icon(self, label: str, active: bool = False) -> QIcon:
         """Return a consistent monochrome line icon for the sidebar."""
         key = "section"
-        if label == "首页":
+        if label == "工作台":
             key = "home"
         elif label == "接口测试":
             key = "test"
-        elif "路线 A" in label and "/接口查看" in label:
-            key = "endpoint"
-        elif "路线 A" in label and "/业务流程" in label:
+        elif label == "UI 自动化":
             key = "workflow"
-        elif "路线 A" in label and "/环境" in label:
-            key = "env_a"
-        elif "路线 A" in label and "/测试用例" in label:
-            key = "cases_a"
-        elif "路线 B" in label and "/接口资料" in label:
-            key = "assets"
-        elif "路线 B" in label and "/环境" in label:
-            key = "env_b"
-        elif "路线 B" in label and "/测试用例" in label:
-            key = "cases_b"
+        elif label == "脚本工坊":
+            key = "source"
         elif label in {"AI 对话", "AI 协作中心"}:
             key = "dialogue"
         elif label in {"AI 模型配置", "AI 模型与连接"}:
@@ -768,7 +1007,7 @@ class MainWindow(QMainWindow):
             key = "project"
         elif "源码" in label or "接口查看" in label:
             key = "source"
-        elif "资料" in label or "资产" in label:
+        elif "资料" in label or "资产" in label or label == "接口调试":
             key = "document"
         elif "流程" in label or "数据流" in label:
             key = "flow"
@@ -780,21 +1019,13 @@ class MainWindow(QMainWindow):
             key = "report"
         elif "AI" in label or "模型" in label:
             key = "ai"
-        elif "能力" in label:
-            key = "capability"
         cache_key = f"{key}:{'active' if active else 'normal'}"
         if cache_key in self._sidebar_icon_cache:
             return self._sidebar_icon_cache[cache_key]
         paths = {
             "home": "<path d='M4 11l8-7 8 7v9h-6v-6h-4v6H4z'/>",
             "test": "<circle cx='12' cy='12' r='3'/><path d='M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6L7 7M17 17l1.4 1.4M18.4 5.6L17 7M7 17l-1.4 1.4'/>",
-            "endpoint": "<circle cx='6' cy='12' r='2'/><circle cx='18' cy='7' r='2'/><circle cx='18' cy='17' r='2'/><path d='M8 12h4c3 0 3-5 4-5M12 12c3 0 3 5 4 5'/>",
             "workflow": "<circle cx='6' cy='6' r='2'/><circle cx='18' cy='6' r='2'/><circle cx='12' cy='18' r='2'/><path d='M8 6h8M7 8l4 8M17 8l-4 8'/>",
-            "env_a": "<circle cx='12' cy='12' r='8'/><path d='M4 12h16M12 4c3 3 3 13 0 16'/>",
-            "cases_a": "<path d='M9 3h6M10 3v5l-5 9a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-9V3'/><path d='M8 15h8'/>",
-            "assets": "<path d='M4 6h6l2 2h8v11H4z'/><path d='M8 12h8M8 16h5'/>",
-            "env_b": "<path d='M4 18h16M6 18V9h5v9M13 18V5h5v13'/>",
-            "cases_b": "<path d='M5 4h14v16H5z'/><path d='M8 9l2 2 4-4M8 15h8'/>",
             "dialogue": "<path d='M4 5h16v11H9l-5 4z'/><path d='M8 10h.01M12 10h.01M16 10h.01'/>",
             "model": "<rect x='5' y='5' width='14' height='14' rx='2'/><path d='M9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M19 9h4M1 15h4M19 15h4M9 9h6v6H9z'/>",
             "project": "<path d='M3 7h7l2 2h9v10H3z'/><path d='M3 7V5h7l2 2'/>",
@@ -805,7 +1036,6 @@ class MainWindow(QMainWindow):
             "run": "<path d='M7 4l12 8-12 8z'/>",
             "report": "<path d='M5 3h10l4 4v14H5z'/><path d='M15 3v5h4M8 12h8M8 16h6'/>",
             "ai": "<path d='M7 8h10a4 4 0 0 1 4 4v1a4 4 0 0 1-4 4H9l-4 3 1-4a4 4 0 0 1-3-4v-1a4 4 0 0 1 4-4z'/><path d='M9 12h.01M13 12h.01M17 12h.01'/>",
-            "capability": "<rect x='4' y='4' width='6' height='6'/><rect x='14' y='4' width='6' height='6'/><rect x='4' y='14' width='6' height='6'/><rect x='14' y='14' width='6' height='6'/>",
             "section": "<path d='M4 7h16M4 12h16M4 17h16'/>",
         }
         color = "#3395ff" if active else "#aebdce"
@@ -959,50 +1189,67 @@ class MainWindow(QMainWindow):
         self._set_primary_header_active()
         self._activate_page(page_index)
 
-    def _activate_primary_route(self, page_index: int, route: str, header):
-        self._set_primary_header_active()
-        self._activate_route_page(page_index, route)
-
     def _activate_primary_action(self, header, action):
         self._set_primary_header_active()
         action()
 
-    def _activate_page(self, page_index):
+    def _ensure_ui_automation_workspace(self):
+        if self.ui_automation_workspace is None:
+            from testpilot.ui.ui_automation_workspace import UIAutomationWorkspace
+
+            self.ui_automation_workspace = UIAutomationWorkspace(self.db, self.ui_automation_page)
+            self.ui_automation_workspace.view_changed.connect(self._sync_ui_automation_view)
+            self.ui_automation_workspace.bridge.run_updated.connect(
+                lambda _: self.refresh_reports() if self.pages.currentIndex() == 4 else None
+            )
+            self.ui_automation_page.layout().addWidget(self.ui_automation_workspace)
+
+    def _sync_ui_automation_view(self, view):
+        names = ("projects", "modules", "cases", "studio", "execution", "reports")
+        if view in names and self.pages.currentIndex() == 10:
+            index = {"cases": 11, "studio": 13}.get(view, 10 + names.index(view))
+            self._activate_page(index, sync_web=False)
+
+    def _activate_page(self, page_index, *, sync_web=True):
         # Programmatic jumps (for example “查看接口资产”) must obey the same
         # single-selection rule as a mouse click.
         self._set_primary_header_active()
-        self.pages.setCurrentIndex(page_index)
+        if 10 <= page_index <= 15:
+            self._ensure_ui_automation_workspace()
+            self.pages.setCurrentIndex(10)
+            if sync_web:
+                self.ui_automation_workspace.show_view(
+                    ("projects", "modules", "cases", "studio", "execution", "reports")[page_index - 10]
+                )
+        else:
+            self.pages.setCurrentIndex(page_index)
         page_names = {
-            0: "项目管理", 1: "接口资产", 2: "环境校验", 3: "测试用例与执行",
-            4: "接口测试报告", 5: "能力中心", 6: "模型与连接", 7: "业务流程与执行", 8: "AI 协作中心", 9: "外部 Runner",
+            0: "项目管理", 1: "接口调试", 2: "环境与鉴权", 3: "用例与回归",
+            4: "运行记录", 6: "模型与连接", 7: "业务流程", 8: "AI 协作", 9: "外部 Runner",
+            10: "项目管理", 11: "模块管理", 12: "用例管理", 13: "脚本工坊", 14: "执行任务", 15: "UI 自动化报告",
         }
-        if hasattr(self, "breadcrumb"):
-            section = "系统配置" if page_index == 8 else "接口测试"
-            route_names = {
-                0: "基础配置", 2: "基础配置", 9: "路线 A：外部工程测试",
-                1: "路线 B：接口资产测试", 3: "路线 B：接口资产测试", 7: "路线 B：接口资产测试",
-            }
-            route = route_names.get(page_index)
-            trail = f"{section}  /  {route}  /  " if route else f"{section}  /  "
-            self.breadcrumb.setText(f"首页  /  {trail}{page_names.get(page_index, '工作台')}")
+        if page_index == WORKBENCH_PAGE:
+            self.breadcrumb.setText("工作台")
+            self._refresh_workbench()
+        elif page_index == 4:
+            self.breadcrumb.setText("工作台  /  运行记录")
+            self.refresh_reports()
+        else:
+            section = "UI 自动化" if 10 <= page_index <= 15 else "扩展工具" if page_index in (8, 9) else "接口测试"
+            self.breadcrumb.setText(f"{section}  /  {page_names[page_index]}")
         for index, buttons in self._nav_buttons.items():
             for button in buttons:
-                route = button.property("route")
-                active = index == page_index and (not route or route == self._active_route)
+                active = index == {4: WORKBENCH_PAGE, 15: 14}.get(page_index, page_index)
                 button.setProperty("active", active)
                 button.setChecked(active)
                 button.setIcon(self._sidebar_icon(str(button.property("iconLabel") or button.property("menuText") or ""), active=active))
                 button.style().unpolish(button)
                 button.style().polish(button)
 
-    def _activate_route_page(self, page_index, route):
-        self._active_route = route
-        self._activate_page(page_index)
-
     def toggle_sidebar(self):
         self._sidebar_collapsed = not self._sidebar_collapsed
         collapsed = self._sidebar_collapsed
-        self.sidebar.setFixedWidth(58 if collapsed else 208)
+        self.sidebar.setFixedWidth(round((58 if collapsed else 208) * normalize_ui_scale(QApplication.instance().property("testpilotUiScale"))))
         self.sidebar_toggle.setIcon(
             self.style().standardIcon(QStyle.SP_ArrowRight if collapsed else QStyle.SP_ArrowLeft)
         )
@@ -1017,12 +1264,6 @@ class MainWindow(QMainWindow):
         for buttons in self._nav_buttons.values():
             for button in buttons:
                 button.setText("" if collapsed else f"  {button.property('menuText')}")
-        for header in self._route_headers:
-            title = str(header.property("menuText") or "")
-            short = "A" if "路线 A" in title else "B" if "路线 B" in title else title[:1]
-            header.setText(short if collapsed else f"  {title}")
-            header.setToolButtonStyle(Qt.ToolButtonIconOnly if collapsed else Qt.ToolButtonTextBesideIcon)
-
     def go_to_page(self, page_index):
         self._activate_page(page_index)
 
@@ -1081,6 +1322,7 @@ class MainWindow(QMainWindow):
         self.summary.setObjectName("AssetHint")
         self.summary.setWordWrap(True)
         self.project_table = QTableWidget(0, 5)
+        self.style_checkable_view(self.project_table)
         self.project_table.setHorizontalHeaderLabels(["项目名称", "资料源", "模块", "接口", "最近更新"])
         self.project_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.project_table.setAlternatingRowColors(True)
@@ -1096,6 +1338,7 @@ class MainWindow(QMainWindow):
         self.project_table.itemSelectionChanged.connect(self.select_project_from_table)
         self.project_table.cellDoubleClicked.connect(lambda *_: self.go_to_page(1))
         self.asset_tree = QTreeWidget()
+        self.style_checkable_view(self.asset_tree)
         self.asset_tree.setFocusPolicy(Qt.NoFocus)
         self.asset_tree.setHeaderLabels(["项目资产结构", "类型 / 方法", "数量 / 路径"])
         self.asset_tree.header().setSectionResizeMode(0, QHeaderView.Stretch)
@@ -1126,6 +1369,9 @@ class MainWindow(QMainWindow):
         source_layout = QVBoxLayout(source_panel); source_layout.setContentsMargins(16, 16, 16, 16); source_layout.setSpacing(10)
         source_heading = QHBoxLayout(); source_heading.addWidget(QLabel("项目列表")); source_heading.itemAt(0).widget().setObjectName("PanelTitle")
         source_heading.addStretch()
+        batch_projects = QPushButton("批量删除"); batch_projects.setProperty("danger", True)
+        batch_projects.clicked.connect(self.delete_checked_projects)
+        source_heading.addWidget(batch_projects)
         source_layout.addLayout(source_heading)
         self.project_filter = QLineEdit(); self.project_filter.setPlaceholderText("搜索项目名称")
         self.project_filter.textChanged.connect(self.filter_project_table)
@@ -1144,8 +1390,12 @@ class MainWindow(QMainWindow):
         self.delete_asset_btn.setProperty("danger", True)
         self.edit_asset_btn.clicked.connect(self.edit_selected_asset)
         self.delete_asset_btn.clicked.connect(self.delete_selected_asset)
+        batch_assets = QPushButton("批量删除")
+        batch_assets.setProperty("danger", True)
+        batch_assets.clicked.connect(self.delete_checked_assets)
         asset_heading.addWidget(asset_title); asset_heading.addStretch()
-        asset_heading.addWidget(reimport_btn); asset_heading.addWidget(self.edit_asset_btn); asset_heading.addWidget(self.delete_asset_btn)
+        asset_heading.addWidget(reimport_btn); asset_heading.addWidget(self.edit_asset_btn)
+        asset_heading.addWidget(self.delete_asset_btn); asset_heading.addWidget(batch_assets)
         assets_layout.addLayout(asset_heading); assets_layout.addWidget(self.asset_summary)
         self.current_source_label = QLabel("尚未导入资料")
         self.current_source_label.setObjectName("SelectedSource")
@@ -1272,6 +1522,7 @@ class MainWindow(QMainWindow):
                 if not path: return
                 parsers = {options[1]: OpenApiParser(), options[2]: PostmanParser(), options[3]: ApifoxParser(), options[4]: DocumentParser(), options[5]: HarParser()}
                 self._save_document(Path(path).name, parsers[choice].parse_file(path))
+            self._project_changed()
             QMessageBox.information(self, "导入完成", "资料已导入当前项目，可使用“对比资料”查看变更。")
         except Exception as exc:
             QMessageBox.critical(self, "导入资料失败", str(exc))
@@ -1287,7 +1538,7 @@ class MainWindow(QMainWindow):
             index += 1
         self.current_project_id = self.db.create_project(final_name, mode="source" if analysis else "document")
         self._save_document(source_name, document, source_analysis=analysis, source_root=source_root)
-        self.refresh_projects()
+        self._project_changed()
         QMessageBox.information(self, "导入完成", f"已创建项目：{final_name}\n识别接口：{len(document.endpoints)} 个")
 
     def _set_import_summary(self, text: str):
@@ -1304,65 +1555,7 @@ class MainWindow(QMainWindow):
             self.summary.append(text)
 
     def _cases_page(self):
-        page = QWidget(); layout = QVBoxLayout(page)
-        title = QLabel("用例生成与执行"); title.setObjectName("PageTitle")
-        subtitle = QLabel("路线 A、路线 B 共用的用例审核、批量执行和结果分析中心"); subtitle.setObjectName("PageSubtitle")
-        self.case_project_label = QLabel("当前项目：未选择"); self.case_project_label.setObjectName("ContextBanner")
-        scope_row = QHBoxLayout()
-        self.case_project_selector = BelowPopupComboBox()
-        self.case_project_selector.currentIndexChanged.connect(self.select_case_project)
-        self.case_module_filter = BelowPopupComboBox()
-        self.case_module_filter.currentIndexChanged.connect(self.refresh_cases)
-        scope_row.addWidget(QLabel("测试项目"))
-        scope_row.addWidget(self.case_project_selector, 1)
-        scope_row.addWidget(QLabel("接口模块"))
-        scope_row.addWidget(self.case_module_filter, 1)
-        self.instruction = QTextEdit()
-        self.instruction.setPlaceholderText("输入测试要求，例如：重点检查必填参数、边界值、Token 失效和越权访问")
-        self.instruction.setMaximumHeight(90)
-        model_row = QHBoxLayout()
-        self.ai_status_label = QLabel("AI：请先检测当前连接")
-        self.ai_status_label.setObjectName("PageSubtitle")
-        self.case_runtime_hint = QLabel("运行配置：请先在“项目运行配置与接口调试”中保存一次项目环境。")
-        self.case_runtime_hint.setObjectName("PageSubtitle")
-        self.max_workers = QSpinBox(); self.max_workers.setRange(1, 8); self.max_workers.setValue(1)
-        self.max_workers.setPrefix("并发 ")
-        model_row.addWidget(self.ai_status_label, 1); model_row.addWidget(self.case_runtime_hint, 2); model_row.addWidget(self.max_workers)
-        buttons = QHBoxLayout()
-        plan_btn = QPushButton("预览测试计划"); plan_btn.clicked.connect(self.preview_plan)
-        generate_btn = QPushButton("生成用例"); generate_btn.clicked.connect(self.generate_test_cases)
-        confirm_btn = QPushButton("确认选中用例"); confirm_btn.clicked.connect(self.confirm_cases)
-        edit_btn = QPushButton("编辑用例"); edit_btn.clicked.connect(self.edit_case)
-        copy_btn = QPushButton("复制用例"); copy_btn.clicked.connect(self.copy_case)
-        delete_case_btn = QPushButton("删除用例"); delete_case_btn.clicked.connect(self.delete_case)
-        run_btn = QPushButton("一键运行已确认用例"); run_btn.clicked.connect(self.run_confirmed_cases)
-        run_selected_btn = QPushButton("执行选中用例"); run_selected_btn.clicked.connect(self.run_selected_cases)
-        rerun_failed_btn = QPushButton("重跑上次失败"); rerun_failed_btn.clicked.connect(self.rerun_failed_cases)
-        stop_btn = QPushButton("停止任务"); stop_btn.clicked.connect(self.stop_run)
-        for button in (plan_btn, generate_btn, confirm_btn, edit_btn, copy_btn, delete_case_btn, run_btn, run_selected_btn, rerun_failed_btn, stop_btn):
-            buttons.addWidget(button)
-        self.case_table = QTableWidget(0, 5)
-        self.case_table.setHorizontalHeaderLabels(["ID", "名称", "优先级", "状态", "风险"])
-        self.case_table.setSelectionBehavior(QTableWidget.SelectRows)
-        # Selection must never create an inline editor.  Editing is an explicit
-        # action through the “编辑用例” button, which prevents text/input overlap.
-        self.case_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
-        self.run_output = QTextEdit(); self.run_output.setReadOnly(True)
-        self.run_progress = QProgressBar(); self.run_progress.setRange(0, 100)
-        # The project selector immediately below already identifies the project;
-        # avoid spending a full banner row on the same information.
-        layout.addWidget(title); layout.addWidget(subtitle)
-        layout.addLayout(scope_row)
-        layout.addWidget(self.instruction)
-        layout.addLayout(model_row); layout.addLayout(buttons); layout.addWidget(self.case_table, 1)
-        layout.addWidget(self.run_progress); layout.addWidget(QLabel("计划 / 执行结果")); layout.addWidget(self.run_output, 1)
-        generate_btn.setProperty("primary", True)
-        run_btn.setProperty("primary", True)
-        delete_case_btn.setProperty("danger", True)
-        self.case_table.setAlternatingRowColors(True)
-        self.case_table.horizontalHeader().setSectionResizeMode(1, QHeaderView.Stretch)
-        self._finish_page(page, layout)
-        return page
+        return build_case_page(self, BelowPopupComboBox)
 
     def _business_flow_execution_page(self):
         page = QScrollArea(); page.setObjectName("BusinessFlowScroll"); page.setWidgetResizable(True)
@@ -1615,26 +1808,225 @@ class MainWindow(QMainWindow):
         return page
 
     def _reports_page(self):
-        page = QWidget(); layout = QVBoxLayout(page)
-        title = QLabel("历史测试报告"); title.setObjectName("PageTitle")
-        subtitle = QLabel("统一查看路线 A 业务流程报告与路线 B 接口用例报告，按类型、名称和时间区分"); subtitle.setObjectName("PageSubtitle")
-        self.report_project_label = QLabel("当前项目：未选择"); self.report_project_label.setObjectName("ContextBanner")
-        refresh = QPushButton("刷新历史"); refresh.clicked.connect(self.refresh_reports)
+        page = QWidget()
+        page.setObjectName("ReportCenterPage")
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(26, 22, 26, 22)
+        layout.setSpacing(12)
+
+        heading = QHBoxLayout()
+        titles = QVBoxLayout()
+        title = QLabel("运行记录")
+        title.setObjectName("PageTitle")
+        subtitle = QLabel("集中查看接口、业务流程和 UI 自动化的执行结果。")
+        subtitle.setObjectName("PageSubtitle")
+        titles.addWidget(title)
+        titles.addWidget(subtitle)
+        heading.addLayout(titles, 1)
+        overview = QPushButton("工作台概览")
+        overview.clicked.connect(lambda: self.go_to_page(WORKBENCH_PAGE))
+        heading.addWidget(overview, 0, Qt.AlignTop)
+        help_button = QPushButton("使用说明")
+        help_button.setObjectName("ReportTextAction")
+        help_button.clicked.connect(lambda: QMessageBox.information(
+            self, "报告说明", "选择报告后可查看执行摘要，并打开已有的 HTML、JSON 或 Runner 产物。"
+        ))
+        heading.addWidget(help_button, 0, Qt.AlignTop)
+        layout.addLayout(heading)
+        self.report_project_label = QLabel("当前项目：全部项目")
+        self.report_project_label.hide()
+
+        filters = QFrame()
+        filters.setObjectName("ReportFilterCard")
+        filter_layout = QGridLayout(filters)
+        filter_layout.setContentsMargins(16, 14, 16, 14)
+        filter_layout.setHorizontalSpacing(12)
+        filter_layout.setVerticalSpacing(0)
+        self.report_project_filter = BelowPopupComboBox()
+        self.report_environment_filter = BelowPopupComboBox()
+        self.report_status_filter = BelowPopupComboBox()
+        self.report_time_filter = BelowPopupComboBox()
+        self.report_type_filter = BelowPopupComboBox()
+        self.report_type_filter.addItems(["全部类型", "接口测试", "业务流程", "UI 自动化", "其他"])
+        for combo in (
+            self.report_project_filter, self.report_environment_filter,
+            self.report_status_filter, self.report_time_filter, self.report_type_filter,
+        ):
+            combo.view().setObjectName("ReportFilterPopup")
+            combo.setMaxVisibleItems(8)
+            combo.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+        self.report_keyword_filter = QLineEdit()
+        self.report_keyword_filter.setPlaceholderText("搜索名称或模块")
+        self.report_keyword_filter.setClearButtonEnabled(True)
+        self.report_status_filter.addItems(["全部状态", "通过", "失败", "运行中", "受阻", "已停止", "待核实"])
+        for label, value in (
+            ("全部时间", "all"), ("今天", "today"), ("最近 7 天", "7d"),
+            ("最近 30 天", "30d"), ("本月", "month"),
+        ):
+            self.report_time_filter.addItem(label, value)
+        fields = [
+            ("名称", self.report_keyword_filter, 2),
+            ("项目", self.report_project_filter, 1),
+            ("环境", self.report_environment_filter, 1),
+            ("类型", self.report_type_filter, 1),
+            ("状态", self.report_status_filter, 1),
+            ("时间", self.report_time_filter, 1),
+        ]
+        column = 0
+        for label, control, span in fields:
+            cell = QVBoxLayout()
+            cell.setSpacing(6)
+            caption = QLabel(label)
+            caption.setObjectName("ReportFilterLabel")
+            cell.addWidget(caption)
+            cell.addWidget(control)
+            filter_layout.addLayout(cell, 0, column, 1, span)
+            for offset in range(span):
+                filter_layout.setColumnStretch(column + offset, 1)
+            column += span
+        actions = QHBoxLayout()
+        actions.setSpacing(8)
+        search = QPushButton("查询")
+        search.setProperty("primary", True)
+        search.clicked.connect(self._apply_report_filters)
+        reset = QPushButton("重置")
+        reset.clicked.connect(self._reset_report_filters)
+        actions.addWidget(search)
+        actions.addWidget(reset)
+        filter_layout.addLayout(actions, 0, column, 1, 1, Qt.AlignBottom)
+        self.report_keyword_filter.returnPressed.connect(self._apply_report_filters)
+        layout.addWidget(filters)
+
+        stats = QHBoxLayout()
+        stats.setSpacing(10)
+        self.report_stat_values = {}
+        for name in ("全部记录", "通过", "失败", "运行中"):
+            card = QFrame()
+            card.setObjectName("ReportStatCard")
+            row = QHBoxLayout(card)
+            row.setContentsMargins(16, 10, 16, 10)
+            text = QVBoxLayout()
+            label = QLabel(name)
+            label.setObjectName("ReportStatLabel")
+            value = QLabel("0")
+            value.setObjectName("ReportStatValue")
+            text.addWidget(label)
+            text.addWidget(value)
+            row.addLayout(text)
+            row.addStretch()
+            stats.addWidget(card, 1)
+            self.report_stat_values[name] = value
+        layout.addLayout(stats)
+
+        content_splitter = QSplitter(Qt.Horizontal)
+        content_splitter.setObjectName("ReportContentSplitter")
+        content_splitter.setChildrenCollapsible(False)
+
+        list_card = QFrame()
+        list_card.setObjectName("ReportListCard")
+        list_layout = QVBoxLayout(list_card)
+        list_layout.setContentsMargins(0, 0, 0, 0)
+        list_layout.setSpacing(0)
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(16, 11, 14, 11)
+        list_title = QLabel("执行列表")
+        list_title.setObjectName("ReportPanelTitle")
+        toolbar.addWidget(list_title)
+        toolbar.addStretch()
+        refresh = QPushButton("刷新")
+        refresh.clicked.connect(self.refresh_reports)
+        toolbar.addWidget(refresh)
+        batch_download = QPushButton("批量下载")
+        batch_download.clicked.connect(self._download_checked_reports)
+        toolbar.addWidget(batch_download)
+        batch_delete = QPushButton("批量删除")
+        batch_delete.setProperty("danger", True)
+        batch_delete.clicked.connect(self._delete_checked_reports)
+        toolbar.addWidget(batch_delete)
+        list_layout.addLayout(toolbar)
+
         self.report_table = QTableWidget(0, 8)
-        self.report_table.setHorizontalHeaderLabels(["类型", "流程/项目", "运行", "状态", "开始", "结束", "HTML", "JSON"])
+        self.style_checkable_view(self.report_table)
+        self.report_table.setObjectName("ReportCenterTable")
+        self.report_table.setHorizontalHeaderLabels([
+            "选择", "运行名称", "所属项目", "执行类型", "状态", "执行时间", "耗时", "操作",
+        ])
         self.report_table.setSelectionBehavior(QTableWidget.SelectRows)
-        self.report_detail = QTextEdit(); self.report_detail.setReadOnly(True)
-        self.report_table.itemSelectionChanged.connect(self.show_report)
-        self.report_table.cellDoubleClicked.connect(lambda *_: self.open_selected_report("html"))
-        open_html = QPushButton("打开 HTML 报告"); open_html.setProperty("primary", True); open_html.clicked.connect(lambda: self.open_selected_report("html"))
-        open_json = QPushButton("打开 JSON 明细"); open_json.clicked.connect(lambda: self.open_selected_report("json"))
-        open_artifacts = QPushButton("打开 Runner 产物"); open_artifacts.clicked.connect(self.open_selected_report_artifacts)
-        report_actions = QHBoxLayout(); report_actions.addWidget(refresh); report_actions.addWidget(open_html); report_actions.addWidget(open_json); report_actions.addWidget(open_artifacts); report_actions.addStretch()
-        layout.addWidget(title); layout.addWidget(subtitle); layout.addLayout(report_actions)
-        layout.addWidget(self.report_table, 1); layout.addWidget(self.report_detail, 1)
+        self.report_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.report_table.setEditTriggers(QTableWidget.NoEditTriggers)
         self.report_table.setAlternatingRowColors(True)
-        self.report_table.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeToContents)
-        self._finish_page(page, layout)
+        self.report_table.setWordWrap(True)
+        self.report_table.setShowGrid(False)
+        self.report_table.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        self.report_table.verticalHeader().hide()
+        header = self.report_table.horizontalHeader()
+        header.setSectionResizeMode(QHeaderView.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Stretch)
+        header.setSectionResizeMode(3, QHeaderView.Stretch)
+        header.setMinimumSectionSize(52)
+        for column, width in ((0, 72), (4, 96), (5, 180), (6, 88), (7, 168)):
+            self.report_table.setColumnWidth(column, width)
+        self.report_table.cellDoubleClicked.connect(lambda row, _: self._select_report_row(row))
+        list_layout.addWidget(self.report_table, 1)
+
+        pagination = QHBoxLayout()
+        pagination.setContentsMargins(14, 9, 14, 9)
+        self.report_total_label = QLabel("共 0 条")
+        self.report_page_size = BelowPopupComboBox()
+        self.report_page_size.addItems(["10 条/页", "20 条/页", "50 条/页"])
+        self.report_page_size.currentIndexChanged.connect(self._apply_report_filters)
+        self.report_page_info = QLabel("第 1 / 1 页")
+        previous = QPushButton("‹")
+        previous.clicked.connect(lambda: self._change_report_page(-1))
+        following = QPushButton("›")
+        following.clicked.connect(lambda: self._change_report_page(1))
+        pagination.addWidget(self.report_total_label)
+        pagination.addWidget(self.report_page_size)
+        pagination.addStretch()
+        pagination.addWidget(previous)
+        pagination.addWidget(self.report_page_info)
+        pagination.addWidget(following)
+        list_layout.addLayout(pagination)
+        content_splitter.addWidget(list_card)
+
+        detail_card = QFrame()
+        detail_card.setObjectName("ReportDetailCard")
+        detail_layout = QVBoxLayout(detail_card)
+        detail_layout.setContentsMargins(20, 16, 20, 16)
+        detail_header = QHBoxLayout()
+        detail_title = QLabel("报告详情")
+        detail_title.setObjectName("ReportPanelTitle")
+        detail_header.addWidget(detail_title)
+        detail_header.addStretch()
+        close_detail = QPushButton("×")
+        close_detail.setObjectName("ReportDetailClose")
+        close_detail.setToolTip("关闭报告详情")
+        close_detail.setAccessibleName("关闭报告详情")
+        close_detail.clicked.connect(self._close_report_detail)
+        detail_header.addWidget(close_detail)
+        detail_layout.addLayout(detail_header)
+        self.report_empty_detail = QLabel(
+            "选择左侧报告查看详情" + chr(10)
+            + "项目、模块、执行结果和报告文件会显示在这里。"
+        )
+        self.report_empty_detail.setObjectName("ReportEmptyDetail")
+        self.report_empty_detail.setAlignment(Qt.AlignCenter)
+        self.report_empty_detail.setWordWrap(True)
+        self.report_detail = QTextEdit()
+        self.report_detail.setObjectName("ReportDetailText")
+        self.report_detail.setReadOnly(True)
+        self.report_detail.hide()
+        detail_layout.addWidget(self.report_empty_detail, 1)
+        detail_layout.addWidget(self.report_detail, 1)
+        detail_card.setMinimumWidth(300)
+        self.report_detail_card = detail_card
+        detail_card.hide()
+        content_splitter.addWidget(detail_card)
+        content_splitter.setStretchFactor(0, 3)
+        content_splitter.setStretchFactor(1, 1)
+        content_splitter.setSizes([920, 330])
+        layout.addWidget(content_splitter, 1)
         return page
 
     def _external_runner_page(self):
@@ -1703,9 +2095,12 @@ class MainWindow(QMainWindow):
         queue_btn = QPushButton("导入 Manifest 并入队"); queue_btn.setProperty("primary", True); queue_btn.clicked.connect(self.queue_external_manifest)
         archive_btn = QPushButton("导入 result.json 并归档"); archive_btn.clicked.connect(self.archive_external_result)
         refresh_btn = QPushButton("刷新任务"); refresh_btn.clicked.connect(self.refresh_external_runner_runs)
+        batch_runs = QPushButton("批量删除"); batch_runs.setProperty("danger", True)
+        batch_runs.clicked.connect(self.delete_checked_runner_tasks)
         self.runner_platform_run_id = QLineEdit(); self.runner_platform_run_id.setPlaceholderText("平台任务 ID（选择表格行后自动填入）")
-        actions.addWidget(queue_btn); actions.addWidget(self.runner_platform_run_id, 1); actions.addWidget(archive_btn); actions.addWidget(refresh_btn)
+        actions.addWidget(queue_btn); actions.addWidget(self.runner_platform_run_id, 1); actions.addWidget(archive_btn); actions.addWidget(refresh_btn); actions.addWidget(batch_runs)
         self.runner_run_table = QTableWidget(0, 9)
+        self.style_checkable_view(self.runner_run_table)
         self.runner_run_table.setHorizontalHeaderLabels(["任务 ID", "run_id", "Runner", "环境", "状态", "创建时间", "结束时间", "产物目录", "操作"])
         self.runner_run_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.runner_run_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -1907,6 +2302,7 @@ class MainWindow(QMainWindow):
         timeout.start(int((payload.get("policy") or {}).get("timeout_seconds", 1800)) * 1000)
         self._external_runner_timeouts[platform_run_id] = timeout
         self._external_runner_processes[platform_run_id] = process
+        self._refresh_activity_indicator()
         self.auto_runner_status.setText(f"运行中：平台任务 #{platform_run_id} · {run_id}"); self.auto_runner_status.setVisible(True)
         self.refresh_external_runner_runs()
         process.start()
@@ -1972,6 +2368,7 @@ class MainWindow(QMainWindow):
             self.auto_runner_status.setVisible(True)
         finally:
             self._external_runner_processes.pop(platform_run_id, None)
+            self._refresh_activity_indicator()
             timeout = self._external_runner_timeouts.pop(platform_run_id, None)
             if timeout is not None:
                 timeout.stop()
@@ -2058,6 +2455,7 @@ class MainWindow(QMainWindow):
                 "status_code": case.get("status_code", ""),
                 "error": case.get("error"),
             })
+        summary["modules"] = sorted({case["module"] for case in cases if case.get("module")})
         report_dir = self.db.path.parent / "reports" / "external-runner"
         html_path, json_path = generate_report(
             report_dir, project_name, cases, summary,
@@ -2158,6 +2556,9 @@ class MainWindow(QMainWindow):
                           (result.get("artifacts") or {}).get("root") or row.get("artifacts_dir", ""))
                 for column, value in enumerate(values):
                     item = QTableWidgetItem(str(value or ""))
+                    if column == 0:
+                        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                        item.setCheckState(Qt.Unchecked)
                     table.setItem(index, column, item)
                 status = str(row.get("status") or "queued").lower()
                 status_label = QLabel(status)
@@ -2192,20 +2593,38 @@ class MainWindow(QMainWindow):
             return
         row = self._runner_run_rows[row_index]
         run_id = int(row["id"])
-        if QMessageBox.question(
-            self, "删除 Runner 任务", f"确定删除平台任务 #{run_id} 及其历史报告索引吗？\n不会删除 SteelMill 原始产物目录。"
-        ) != QMessageBox.Yes:
+        if not self._confirm_action("删除 Runner 任务", f"确定删除平台任务 #{run_id} 及其历史报告索引吗？\n不会删除 SteelMill 原始产物目录。"
+        ):
             return
-        for evidence in self.db.list_evidence_reports(int(row["project_id"])):
-            try:
-                platform_run_id = json.loads(evidence.get("summary_json") or "{}").get("platform_run_id")
-                if int(platform_run_id) == run_id:
-                    self.db.delete_evidence_report(int(evidence["id"]))
-            except (TypeError, ValueError):
-                continue
-        self.db.delete_runner_run(run_id)
+        self._delete_runner_task_records([row])
         self.refresh_external_runner_runs(); self.refresh_reports()
         self.statusBar().showMessage(f"已删除平台任务 #{run_id}，原始产物目录未删除。", 4000)
+
+    def delete_checked_runner_tasks(self):
+        rows = [self._runner_run_rows[index] for index in range(self.runner_run_table.rowCount())
+                if self.runner_run_table.item(index, 0).checkState() == Qt.Checked]
+        if not rows:
+            QMessageBox.information(self, "提示", "请先勾选需要删除的任务。")
+            return
+        if any(str(row.get("status") or "") in {"queued", "running"} for row in rows):
+            QMessageBox.warning(self, "无法删除", "选中项包含排队或运行中的任务，请等待任务结束。")
+            return
+        if not self._confirm_action("批量删除任务", f"确定删除 {len(rows)} 个平台任务及其历史报告索引吗？\n原始产物目录不会删除。"):
+            return
+        self._delete_runner_task_records(rows)
+        self.refresh_external_runner_runs(); self.refresh_reports()
+
+    def _delete_runner_task_records(self, rows: list[dict]):
+        for row in rows:
+            run_id = int(row["id"])
+            for evidence in self.db.list_evidence_reports(int(row["project_id"])):
+                try:
+                    platform_run_id = json.loads(evidence.get("summary_json") or "{}").get("platform_run_id")
+                    if int(platform_run_id) == run_id:
+                        self.db.delete_evidence_report(int(evidence["id"]))
+                except (TypeError, ValueError):
+                    continue
+            self.db.delete_runner_run(run_id)
 
     def show_external_runner_run(self):
         row_index = self.runner_run_table.currentRow()
@@ -2250,44 +2669,178 @@ class MainWindow(QMainWindow):
         QApplication.clipboard().setText(json.dumps(manifest, ensure_ascii=False, indent=2))
         self.statusBar().showMessage("Manifest 已复制。", 3000)
 
-    def _capability_page(self):
-        page = QWidget(); layout = QVBoxLayout(page)
-        title = QLabel("测试能力中心"); title.setObjectName("PageTitle")
-        subtitle = QLabel("统一项目、环境、用例、任务和报告基础上的分层测试能力")
-        subtitle.setObjectName("PageSubtitle")
-        table = QTableWidget(0, 4)
-        table.setHorizontalHeaderLabels(["能力层", "建设阶段", "状态", "主要能力"])
-        capabilities = [
-            ("接口测试", "第一阶段", "可用", "路线 B 完整闭环；路线 A 为源码导入、静态证据和测试草稿基础支持"),
-            ("数据流与状态", "V4 R1", "可用", "可见/隐藏工艺、SQLite schema、前后状态、运行时 Trace 和副作用观察"),
-            ("AI 受控对话", "V4 R3", "可用", "问题清单、证据引用、artifact、人工审批和白名单工具边界"),
-            ("组合差异与重放", "V4 R4", "基础支持", "A/B 差异报告、脱敏重放包；仍需完善跨系统运行时差异"),
-            ("UI 自动化", "第二阶段", "规划中", "Playwright 页面流程、截图与 Trace"),
-            ("性能测试", "第三阶段", "规划中", "Locust 场景、负载控制与性能指标"),
-            ("鲁棒性测试", "第三阶段", "规划中", "超时、中断、异常响应与恢复验证"),
-            ("安全性测试", "第四阶段", "规划中", "授权范围内的非破坏性安全检查"),
-            ("回归测试", "平台能力", "规划中", "变更影响、用例复用、基线与趋势"),
-            ("集成测试", "平台能力", "规划中", "跨接口依赖、业务链路和系统集成"),
-        ]
-        table.setRowCount(len(capabilities))
-        for row, values in enumerate(capabilities):
-            for column, value in enumerate(values):
-                item = QTableWidgetItem(value)
-                if column == 2 and value == "可用":
-                    item.setForeground(Qt.darkGreen)
-                table.setItem(row, column, item)
-        table.setAlternatingRowColors(True)
-        table.horizontalHeader().setSectionResizeMode(3, QHeaderView.Stretch)
-        table.verticalHeader().setDefaultSectionSize(46)
-        note = QLabel(
-            "分层原则：工作空间管理多个项目；每个项目共享环境与资产；"
-            "不同测试能力复用统一用例、执行任务和报告体系。"
-        )
-        note.setObjectName("ContextBanner")
-        note.setWordWrap(True)
-        layout.addWidget(title); layout.addWidget(subtitle); layout.addWidget(note); layout.addWidget(table, 1)
+    def _workbench_page(self):
+        self.workbench_scroll = QScrollArea()
+        self.workbench_scroll.setObjectName("WorkbenchScroll")
+        self.workbench_scroll.setFrameShape(QFrame.NoFrame)
+        self.workbench_scroll.setWidgetResizable(True)
+        page = QWidget()
+        layout = QVBoxLayout(page)
         self._finish_page(page, layout)
-        return page
+        self.workbench_scroll.setWidget(page)
+        layout.addWidget(QLabel("接口测试工作台", objectName="PageTitle"))
+        intro = QLabel("复用测试环境和接口资料，本地生成基础用例，再用同一批用例做回归。", objectName="PageSubtitle")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+
+        context = QFrame(objectName="WorkbenchContext")
+        fields = QGridLayout(context)
+        fields.setContentsMargins(18, 13, 18, 13)
+        fields.setSpacing(9)
+        self.workbench_project = BelowPopupComboBox()
+        self.workbench_environment = BelowPopupComboBox()
+        for column, (label, selector) in enumerate((
+            ("当前项目", self.workbench_project), ("运行环境", self.workbench_environment),
+        )):
+            caption = QLabel(label, objectName="WorkbenchField")
+            caption.setBuddy(selector)
+            selector.setPlaceholderText("暂无项目" if column == 0 else "暂无已保存环境")
+            selector.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            selector.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
+            fields.addWidget(caption, 0, column)
+            fields.addWidget(selector, 1, column)
+            fields.setColumnStretch(column, 1)
+        self.workbench_project.activated.connect(
+            lambda index: self.projects.setCurrentIndex(self.projects.findData(self.workbench_project.itemData(index)))
+        )
+        self.workbench_environment.activated.connect(self._select_workbench_environment)
+        self.workbench_manage_environment = QPushButton("环境与鉴权")
+        self.workbench_manage_environment.clicked.connect(lambda: self.go_to_page(2))
+        fields.addWidget(self.workbench_manage_environment, 1, 2)
+        self.workbench_environment_status = QLabel(objectName="PageSubtitle")
+        self.workbench_environment_status.setWordWrap(True)
+        fields.addWidget(self.workbench_environment_status, 2, 0, 1, 3)
+        layout.addWidget(context)
+
+        tasks = QFrame(objectName="Card")
+        rows = QGridLayout(tasks)
+        rows.setContentsMargins(18, 13, 18, 13)
+        rows.setHorizontalSpacing(10)
+        rows.setVerticalSpacing(8)
+        rows.setColumnStretch(0, 1)
+        for row, (title, description, actions) in enumerate((
+            ("接口资料与调试", "workbench_asset_status", (
+                ("workbench_import_button", "导入资料", self._import_from_workbench),
+                ("workbench_debug_button", "接口调试", lambda: self.go_to_page(1)),
+            )),
+            ("基础用例", "workbench_case_status", (
+                ("workbench_generate_button", "生成基础用例", self._generate_workbench_cases),
+                ("workbench_cases_button", "查看用例库", lambda: self._open_case_workbench(0)),
+            )),
+            ("接口回归", "workbench_run_status", (
+                ("workbench_run_button", "执行任务", lambda: self._open_case_workbench(1)),
+                ("workbench_report_button", "运行记录", lambda: self.go_to_page(4)),
+            )),
+        )):
+            if row:
+                divider = QFrame(objectName="WorkbenchDivider")
+                divider.setFixedHeight(1)
+                rows.addWidget(divider, row * 2 - 1, 0, 1, 3)
+            text = QVBoxLayout()
+            text.setContentsMargins(0, 3, 0, 3)
+            text.setSpacing(3)
+            heading = QLabel(title, objectName="PanelTitle")
+            heading.setWordWrap(True)
+            text.addWidget(heading)
+            hint = QLabel(objectName="PageSubtitle")
+            hint.setWordWrap(True)
+            setattr(self, description, hint)
+            text.addWidget(hint)
+            rows.addLayout(text, row * 2, 0)
+            for column, (name, label, handler) in enumerate(actions, 1):
+                button = QPushButton(label, objectName="WorkbenchAction")
+                button.setProperty("workbenchPrimary", column == 1)
+                button.clicked.connect(handler)
+                rows.addWidget(button, row * 2, column)
+                setattr(self, name, button)
+        layout.addWidget(tasks)
+        layout.addStretch()
+        return self.workbench_scroll
+
+    def _refresh_workbench(self):
+        project_id = self.current_project_id
+        project = self.workbench_project
+        project.clear()
+        for index in range(self.projects.count()):
+            project.addItem(self.projects.itemText(index), self.projects.itemData(index))
+        project.setCurrentIndex(project.findData(project_id))
+        project.setEnabled(project.count() > 0)
+
+        environments = self.db.list_environments(project_id) if project_id else []
+        selector = self.workbench_environment
+        selector.clear()
+        for environment in environments:
+            selector.addItem(environment["name"], environment["id"])
+        index = selector.findText(self.env_name.text())
+        selector.setCurrentIndex(index)
+        selector.setEnabled(bool(environments))
+        if index < 0:
+            state = "保存测试环境后，可在这里切换。" if project_id else "导入资料以创建项目，再保存测试环境。"
+        elif not environments[index]["base_url"]:
+            state = "当前环境缺少 Base URL。"
+        elif self.db.get_setting(f"environment_authorized:{project_id}:{environments[index]['name']}", "0") == "1":
+            state = "当前环境已保存并确认授权。"
+        else:
+            state = "当前环境已保存，执行前请确认授权。"
+        self.workbench_environment_status.setText(state)
+        self.workbench_manage_environment.setEnabled(project_id is not None)
+
+        endpoints = self.db.list_endpoints(project_id) if project_id else []
+        cases = self.db.list_test_cases(project_id) if project_id else []
+        drafts = sum(case["review_status"] == "draft" for case in cases)
+        confirmed = sum(case["review_status"] == "confirmed" for case in cases)
+        self.workbench_asset_status.setText(
+            f"已导入 {len(endpoints)} 个接口。调试后可把请求保存为用例。" if endpoints
+            else "支持导入 OpenAPI、Postman、HAR 等资料。"
+        )
+        self.workbench_case_status.setText(
+            f"待审核 {drafts} 条，已确认 {confirmed} 条。基础用例可用本地规则补齐。" if cases
+            else "按接口定义生成正向、负向和边界用例草稿，无需调用 AI。"
+        )
+        self.workbench_run_status.setText(
+            f"可复用 {confirmed} 条已确认用例。在执行任务中查看结果或重跑失败用例。" if confirmed
+            else "审核确认用例后，即可用同一批用例反复回归。"
+        )
+        self.workbench_debug_button.setEnabled(bool(endpoints))
+        self.workbench_generate_button.setEnabled(bool(endpoints))
+        for button in (self.workbench_cases_button, self.workbench_run_button):
+            button.setEnabled(project_id is not None)
+
+    def _select_workbench_environment(self, index):
+        if index < 0:
+            return
+        saved_index = self.env_selector.findData(self.workbench_environment.itemData(index))
+        if saved_index < 0:
+            return
+        if saved_index == self.env_selector.currentIndex():
+            self.select_environment()
+        else:
+            self.env_selector.setCurrentIndex(saved_index)
+        self._refresh_workbench()
+
+    def _import_from_workbench(self):
+        if self.current_project_id:
+            self.import_into_current_project()
+        else:
+            self.import_project()
+
+    def _open_case_workbench(self, index):
+        self.case_tabs.setCurrentIndex(index)
+        self.go_to_page(3)
+
+    def _generate_workbench_cases(self):
+        if not self._require_project():
+            return
+        existing = {(case["endpoint_id"], case["name"]) for case in self.db.list_test_cases(self.current_project_id)}
+        candidates = generate_cases(self.db.list_endpoints(self.current_project_id), "正向、负向、边界")
+        drafts = [case for case in candidates if (case["endpoint_id"], case["name"]) not in existing]
+        if drafts:
+            self.db.save_test_cases(self.current_project_id, drafts)
+        self.refresh_case_module_filter()
+        self.refresh_cases()
+        self._open_case_workbench(0)
+        message = f"已新增 {len(drafts)} 条基础用例草稿，请审核请求参数和断言。" if drafts else "基础用例已存在，可在用例库中继续使用。"
+        self._show_case_generation_message(message)
 
     def _ai_hub_page(self):
         """One home for AI collaboration and optional model connectivity."""
@@ -2465,7 +3018,7 @@ class MainWindow(QMainWindow):
         return page
 
     def _quick_ai_sidebar(self):
-        panel = QFrame(); panel.setObjectName("QuickAIPanel"); panel.setFixedWidth(380); panel.setVisible(False)
+        panel = QFrame(); panel.setObjectName("QuickAIPanel"); panel.setFixedWidth(round(380 * normalize_ui_scale(QApplication.instance().property("testpilotUiScale")))); panel.setVisible(False)
         layout = QVBoxLayout(panel); layout.setContentsMargins(14, 14, 14, 14); layout.setSpacing(10)
         header = QHBoxLayout(); title = QLabel("AI 测试助手"); title.setObjectName("QuickAITitle")
         shortcut = QLabel("Ctrl+K"); shortcut.setObjectName("ShortcutBadge")
@@ -2523,6 +3076,7 @@ class MainWindow(QMainWindow):
         # The table is retained as the selection model used by existing import,
         # edit and delete flows.  The user-facing navigator is the module tree.
         self.endpoint_table = QTableWidget(0, 3); self.endpoint_table.setObjectName("EndpointList")
+        self.style_checkable_view(self.endpoint_table)
         self.endpoint_table.setHorizontalHeaderLabels(["方法", "接口名称", "路径"])
         self.endpoint_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.endpoint_table.itemSelectionChanged.connect(self.show_endpoint); self.endpoint_table.setVisible(False)
@@ -2620,14 +3174,14 @@ class MainWindow(QMainWindow):
         if not hasattr(self, "endpoint_debug_environment"):
             return
         selector = self.endpoint_debug_environment
-        selected = selector.currentData()
+        selected_name = self.env_name.text()
         environments = self.db.list_environments(self.current_project_id) if self.current_project_id else []
         selector.blockSignals(True)
         selector.clear()
         for environment in environments:
             selector.addItem(str(environment.get("name") or "未命名环境"), environment.get("id"))
         selector.addItem("配置环境 URL…", "__manage__")
-        index = selector.findData(selected)
+        index = selector.findText(selected_name)
         selector.setCurrentIndex(index if index >= 0 else (0 if environments else selector.count() - 1))
         selector.blockSignals(False)
 
@@ -2646,7 +3200,6 @@ class MainWindow(QMainWindow):
         )
         if environment:
             self._load_environment(environment)
-            self._sync_endpoint_url_query()
 
     def _endpoint_page_apifox(self):
         """Apifox-style interface workbench, while preserving TestPilot data flows."""
@@ -2685,6 +3238,7 @@ class MainWindow(QMainWindow):
 
         # Existing edit, delete and import flows use this hidden selection model.
         self.endpoint_table = QTableWidget(0, 3); self.endpoint_table.setObjectName("EndpointList")
+        self.style_checkable_view(self.endpoint_table)
         self.endpoint_table.setHorizontalHeaderLabels(["方法", "接口名称", "路径"])
         self.endpoint_table.setSelectionBehavior(QTableWidget.SelectRows)
         self.endpoint_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
@@ -2820,10 +3374,15 @@ class MainWindow(QMainWindow):
 
         action_bar = QFrame(); action_bar.setObjectName("EndpointActionBar")
         actions = QHBoxLayout(action_bar); actions.setContentsMargins(8, 6, 8, 6); actions.setSpacing(8)
+        trial = QPushButton("准备数据并试跑")
+        trial.setObjectName("EndpointActionButton")
+        trial.clicked.connect(self._show_endpoint_trials)
         login = QPushButton("验证登录"); login.setObjectName("EndpointActionButton"); login.clicked.connect(self.verify_environment_login)
         delete = QPushButton("删除接口"); delete.setProperty("danger", True); delete.clicked.connect(self.delete_endpoint)
+        batch_delete = QPushButton("批量删除"); batch_delete.setProperty("danger", True); batch_delete.clicked.connect(self.delete_checked_endpoints)
         delete.setFixedHeight(30); login.setFixedHeight(30)
-        actions.addWidget(login); actions.addSpacing(8); actions.addWidget(delete); actions.addStretch()
+        batch_delete.setFixedHeight(30)
+        actions.addWidget(trial); actions.addWidget(login); actions.addSpacing(8); actions.addWidget(delete); actions.addWidget(batch_delete); actions.addStretch()
         response_panel = QFrame(); response_panel.setObjectName("EndpointResponsePanel")
         response_layout = QVBoxLayout(response_panel); response_layout.setContentsMargins(10, 8, 10, 8); response_layout.setSpacing(6)
         response_header = QHBoxLayout(); response_header.addWidget(QLabel("响应结果", objectName="EndpointResponseTitle")); response_header.addStretch()
@@ -2869,7 +3428,12 @@ class MainWindow(QMainWindow):
         workbench.setSizes([220, 590, 310]); groups.setMinimumWidth(190); request.setMinimumWidth(500); definition.setMinimumWidth(285)
         layout.addWidget(title); layout.addWidget(subtitle); layout.addLayout(filters); layout.addWidget(workbench, 1)
         self._finish_page(page, layout)
-        return page
+        scroll = QScrollArea()
+        scroll.setObjectName("EndpointAssetScroll")
+        scroll.setWidgetResizable(True)
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
+        scroll.setWidget(page)
+        return scroll
 
     def _environment_validation_page(self):
         """Route A environment dashboard.  It keeps the real configuration fields
@@ -2880,8 +3444,8 @@ class MainWindow(QMainWindow):
         page.setFocusPolicy(Qt.NoFocus)
         content = QWidget(); content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Maximum)
         layout = QVBoxLayout(content); layout.setAlignment(Qt.AlignTop); page.setWidget(content)
-        title = QLabel("环境校验"); title.setObjectName("PageTitle")
-        subtitle = QLabel("校验测试环境、认证能力与接口资产可用性，确保后续流程测试可执行。")
+        title = QLabel("环境与鉴权"); title.setObjectName("PageTitle")
+        subtitle = QLabel("保存测试环境和账号，检查连通性、登录认证与接口可用性。")
         subtitle.setObjectName("PageSubtitle")
 
         setup_card = QFrame(); setup_card.setObjectName("ValidationConfigCard")
@@ -2904,6 +3468,7 @@ class MainWindow(QMainWindow):
         self.auth_status_hint.setObjectName("ValidationHint")
         save_environment_button = QPushButton("保存测试环境"); save_environment_button.clicked.connect(self.save_environment)
         validate_button = QPushButton("▶  开始环境校验"); validate_button.setProperty("primary", True); validate_button.clicked.connect(self.run_environment_validation)
+        self.validation_start_button = validate_button
         setup.addWidget(self.validation_project_selector, 1, 0); setup.addWidget(self.env_selector, 1, 1); setup.addWidget(self.base_url, 1, 2); setup.addWidget(save_environment_button, 1, 3); setup.addWidget(validate_button, 1, 4)
         setup.setColumnStretch(0, 1); setup.setColumnStretch(1, 1); setup.setColumnStretch(2, 2)
 
@@ -2994,6 +3559,7 @@ class MainWindow(QMainWindow):
         self.validation_log.setWidget(self.validation_log_content)
         self._set_validation_log([("", "等待开始环境校验", "pending")])
         rerun = QPushButton("↻  重新校验"); rerun.clicked.connect(self.run_environment_validation)
+        self.validation_rerun_button = rerun
         export_report = QPushButton("⇩  导出校验报告"); export_report.setObjectName("ValidationExportReport"); export_report.clicked.connect(self.export_environment_validation_report)
         log_layout.addWidget(log_title); log_layout.addWidget(self.validation_log, 1); log_layout.addWidget(rerun); log_layout.addWidget(export_report)
 
@@ -3019,6 +3585,12 @@ class MainWindow(QMainWindow):
         save = QPushButton("保存并启用一键回归"); save.setProperty("primary", True); save.clicked.connect(self.save_environment)
         runtime_left = QWidget(); runtime_left_layout = QVBoxLayout(runtime_left); runtime_left_layout.setContentsMargins(0, 0, 0, 0); runtime_left_layout.setSpacing(8)
         runtime_actions = QHBoxLayout(); runtime_actions.addWidget(save); runtime_actions.addStretch()
+        auth_options = QPushButton("鉴权配置")
+        auth_options.clicked.connect(self._edit_auth_profile)
+        data_templates = QPushButton("数据模板")
+        data_templates.clicked.connect(self._edit_data_templates)
+        runtime_actions.insertWidget(1, auth_options)
+        runtime_actions.insertWidget(2, data_templates)
         runtime_left_layout.addLayout(runtime_form); runtime_left_layout.addLayout(runtime_actions)
         runtime_help = QFrame(); runtime_help.setObjectName("RuntimeHelpCard")
         runtime_help_layout = QVBoxLayout(runtime_help); runtime_help_layout.setContentsMargins(16, 14, 16, 14); runtime_help_layout.setSpacing(6)
@@ -3351,10 +3923,9 @@ class MainWindow(QMainWindow):
                 "未检测到 npm。请先安装 Node.js，再点击“安装 Codex”。"
             )
             return
-        if QMessageBox.question(
-            self, "安装 Codex",
+        if not self._confirm_action("安装 Codex",
             "将通过 npm 安装官方 @openai/codex。是否继续？",
-        ) != QMessageBox.Yes:
+        ):
             return
         started = QProcess.startDetached(npm, ["install", "-g", "@openai/codex"])
         success = started[0] if isinstance(started, tuple) else started
@@ -3383,7 +3954,10 @@ class MainWindow(QMainWindow):
     def refresh_projects(self):
         selected = self.current_project_id
         self.projects.blockSignals(True); self.projects.clear()
-        overviews = self.db.list_project_overviews()
+        overviews = [item for item in self.db.list_project_overviews()
+                     if item["mode"] != "ui_automation"]
+        if selected not in {item["id"] for item in overviews}:
+            selected = overviews[0]["id"] if overviews else None
         for project in overviews:
             self.projects.addItem(project["name"], project["id"])
         self.projects.blockSignals(False)
@@ -3394,6 +3968,14 @@ class MainWindow(QMainWindow):
         case_index = self.case_project_selector.findData(selected)
         self.case_project_selector.setCurrentIndex(max(0, case_index))
         self.case_project_selector.blockSignals(False)
+        if hasattr(self, "case_run_project_selector"):
+            self.case_run_project_selector.blockSignals(True)
+            self.case_run_project_selector.clear()
+            for project in overviews:
+                self.case_run_project_selector.addItem(project["name"], project["id"])
+            index = self.case_run_project_selector.findData(selected)
+            self.case_run_project_selector.setCurrentIndex(max(0, index))
+            self.case_run_project_selector.blockSignals(False)
         if hasattr(self, "endpoint_project_selector"):
             self.endpoint_project_selector.blockSignals(True)
             self.endpoint_project_selector.clear()
@@ -3431,6 +4013,8 @@ class MainWindow(QMainWindow):
                     item = QTableWidgetItem(str(value))
                     if column == 0:
                         item.setData(Qt.UserRole, project["id"])
+                        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                        item.setCheckState(Qt.Unchecked)
                         item.setTextAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                     elif column == 4:
                         item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
@@ -3460,7 +4044,10 @@ class MainWindow(QMainWindow):
             if self.project_table.currentRow() < 0:
                 self.project_table.selectRow(max(0, self.projects.currentIndex()))
         else:
-            self.current_project_id = None; self.refresh_endpoints(); self.asset_tree.clear()
+            if self.current_project_id is not None:
+                self._project_changed()
+        if self.pages.currentIndex() == WORKBENCH_PAGE:
+            self._refresh_workbench()
 
     def select_project_from_table(self):
         row = self.project_table.currentRow()
@@ -3487,12 +4074,19 @@ class MainWindow(QMainWindow):
             self.project_table.setRowHidden(row, bool(keyword and name_item and keyword not in name_item.text().lower()))
 
     def _project_changed(self):
-        self.current_project_id = self.projects.currentData()
+        project_id = self.projects.currentData()
+        selected_environment = self.env_selector.currentText() if project_id == self.current_project_id else ""
+        self.current_project_id = project_id
         if hasattr(self, "case_project_selector"):
             index = self.case_project_selector.findData(self.current_project_id)
             self.case_project_selector.blockSignals(True)
             self.case_project_selector.setCurrentIndex(max(0, index))
             self.case_project_selector.blockSignals(False)
+        if hasattr(self, "case_run_project_selector"):
+            index = self.case_run_project_selector.findData(self.current_project_id)
+            self.case_run_project_selector.blockSignals(True)
+            self.case_run_project_selector.setCurrentIndex(max(0, index))
+            self.case_run_project_selector.blockSignals(False)
         if hasattr(self, "endpoint_project_selector"):
             index = self.endpoint_project_selector.findData(self.current_project_id)
             self.endpoint_project_selector.blockSignals(True)
@@ -3515,30 +4109,37 @@ class MainWindow(QMainWindow):
         self.refresh_endpoint_filters()
         self.refresh_case_module_filter()
         self.refresh_endpoints()
-        if self.current_project_id:
-            envs = self.db.list_environments(self.current_project_id)
-            self.env_selector.blockSignals(True)
-            self.env_selector.clear()
-            for item in envs:
-                self.env_selector.addItem(item["name"], item["id"])
-            self.env_selector.blockSignals(False)
-            if envs:
-                self._load_environment(envs[0])
-            else:
-                self.env_name.setText("测试环境")
-                self.base_url.clear()
-                self.headers.setPlainText("{}")
-                self.variables.setPlainText("{}")
-                self.environment_confirmed.setChecked(False)
+        envs = self.db.list_environments(project_id) if project_id else []
+        self.env_selector.blockSignals(True)
+        self.env_selector.clear()
+        for item in envs:
+            self.env_selector.addItem(item["name"], item["id"])
+        self.env_selector.blockSignals(False)
+        if envs:
+            environment = next((item for item in envs if item["name"] == selected_environment), envs[0])
+            self._load_environment(environment)
+        else:
+            self.env_selector.setEditText("测试环境")
+            self.base_url.clear()
+            self.headers.setPlainText("{}")
+            self.variables.setPlainText("{}")
+            self.auth_username.clear()
+            self.auth_password.clear()
+            self.environment_confirmed.setChecked(False)
+            self._refresh_auth_status_hint()
         self._refresh_endpoint_debug_environments()
+        self._refresh_case_environment_filters()
+        self._load_case_requirement()
         if hasattr(self, "case_table"):
             self.refresh_cases()
-        if hasattr(self, "report_table"):
+        if self.pages.currentIndex() == 4:
             self.refresh_reports()
         if hasattr(self, "runner_run_table"):
             self.refresh_external_runner_runs()
         if hasattr(self, "workflow_selector"):
             self.refresh_workflows()
+        if self.pages.currentIndex() == WORKBENCH_PAGE:
+            self._refresh_workbench()
 
     def refresh_asset_tree(self):
         if not hasattr(self, "asset_tree"):
@@ -3569,6 +4170,8 @@ class MainWindow(QMainWindow):
                     project_root, [row["source_name"], row["kind"], ""]
                 )
                 source_nodes[source_id].setData(0, Qt.UserRole + 1, {"kind": "source", "id": source_id})
+                source_nodes[source_id].setFlags(source_nodes[source_id].flags() | Qt.ItemIsUserCheckable)
+                source_nodes[source_id].setCheckState(0, Qt.Unchecked)
                 source_counts[source_id] = 0
             if row["endpoint_id"] is None:
                 continue
@@ -3584,6 +4187,8 @@ class MainWindow(QMainWindow):
             )
             endpoint_node.setData(0, Qt.UserRole, row["endpoint_id"])
             endpoint_node.setData(0, Qt.UserRole + 1, {"kind": "endpoint", "id": row["endpoint_id"]})
+            endpoint_node.setFlags(endpoint_node.flags() | Qt.ItemIsUserCheckable)
+            endpoint_node.setCheckState(0, Qt.Unchecked)
         for source_id, source_node in source_nodes.items():
             source_node.setText(2, f"{source_counts[source_id]} 个接口")
         project_root.setText(2, f"{len(source_nodes)} 个资料源")
@@ -3658,7 +4263,7 @@ class MainWindow(QMainWindow):
     def delete_source(self, source_id: int):
         if not self.current_project_id:
             return
-        if QMessageBox.question(self, "删除资料", "确定删除这份导入资料及其接口吗？") != QMessageBox.Yes:
+        if not self._confirm_action("删除资料", "确定删除这份导入资料及其接口吗？"):
             return
         self.db.delete_source(source_id, self.current_project_id)
         self.db.audit(self.current_project_id, "delete_source", {"source_id": source_id})
@@ -3805,7 +4410,7 @@ class MainWindow(QMainWindow):
             message = "确定删除这份资料及其全部接口吗？"
         else:
             message = "确定删除选中的接口吗？"
-        if QMessageBox.question(self, "删除资产", message) != QMessageBox.Yes:
+        if not self._confirm_action("删除资产", message):
             return
         if selected["kind"] == "source":
             self.db.delete_source(selected["id"], self.current_project_id)
@@ -3813,6 +4418,37 @@ class MainWindow(QMainWindow):
             self.db.delete_endpoint(selected["id"])
         self.db.audit(self.current_project_id, "delete_asset", selected)
         self.refresh_projects(); self.refresh_endpoints()
+
+    def delete_checked_assets(self):
+        if not self.current_project_id:
+            return
+        sources = set()
+        endpoints = set()
+        root = self.asset_tree.topLevelItem(0)
+        if root:
+            for source_index in range(root.childCount()):
+                source = root.child(source_index)
+                source_data = source.data(0, Qt.UserRole + 1)
+                if source.checkState(0) == Qt.Checked:
+                    sources.add(int(source_data["id"]))
+                    continue
+                for module_index in range(source.childCount()):
+                    module = source.child(module_index)
+                    for endpoint_index in range(module.childCount()):
+                        endpoint = module.child(endpoint_index)
+                        if endpoint.checkState(0) == Qt.Checked:
+                            endpoints.add(int(endpoint.data(0, Qt.UserRole + 1)["id"]))
+        if not sources and not endpoints:
+            QMessageBox.information(self, "提示", "请先勾选需要删除的资料源或接口。")
+            return
+        if not self._confirm_action("批量删除资产", f"确定删除 {len(sources)} 个资料源和 {len(endpoints)} 个接口吗？\n资料源下的接口会一并删除。"):
+            return
+        for source_id in sources:
+            self.db.delete_source(source_id, self.current_project_id)
+        for endpoint_id in endpoints:
+            self.db.delete_endpoint(endpoint_id)
+        self.db.audit(self.current_project_id, "delete_assets", {"sources": sorted(sources), "endpoints": sorted(endpoints)})
+        self.refresh_projects(); self.refresh_asset_tree(); self.refresh_endpoints()
 
     def refresh_context_labels(self):
         name = self.projects.currentText() if self.current_project_id else "未选择"
@@ -3840,19 +4476,12 @@ class MainWindow(QMainWindow):
         runtime_hint.setText(f"运行配置：{env['name']} · {env.get('base_url') or '未填写 Base URL'} · {state}")
 
     def _detected_project_auth(self) -> tuple[bool, dict | None]:
-        """Infer the usual login entry from imported API assets, without asking users for headers."""
-        if not self.current_project_id:
-            return False, None
-        endpoints = self.db.list_endpoints(self.current_project_id)
-        login = next((item for item in endpoints if item.get("method", "").upper() == "POST"
-                      and any(token in item.get("path", "").lower() for token in ("/login", "/signin", "/sign-in"))), None)
-        secured = False
-        for item in endpoints:
-            try:
-                secured = secured or bool(json.loads(item.get("definition_json") or "{}").get("security"))
-            except (TypeError, ValueError):
-                continue
-        return bool(login or secured), login
+        endpoints = self.db.list_endpoints(self.current_project_id) if self.current_project_id else []
+        return detect_login(endpoints)
+
+    def _runtime_auth(self, headers: dict, variables: dict) -> AuthenticatedClient:
+        endpoints = self.db.list_endpoints(self.current_project_id) if self.current_project_id else []
+        return AuthenticatedClient(self.base_url.text().strip(), headers, variables, endpoints)
 
     def _refresh_auth_status_hint(self) -> None:
         hint = getattr(self, "auth_status_hint", None)
@@ -3866,46 +4495,9 @@ class MainWindow(QMainWindow):
         else:
             hint.setText("已识别受保护接口：请首次填写测试账号，系统会自动复用认证信息")
 
-    @staticmethod
-    def _find_token(payload):
-        if isinstance(payload, dict):
-            for key in ("access_token", "accessToken", "token", "jwt"):
-                if payload.get(key):
-                    return str(payload[key])
-            for value in payload.values():
-                token = MainWindow._find_token(value)
-                if token:
-                    return token
-        if isinstance(payload, list):
-            for value in payload:
-                token = MainWindow._find_token(value)
-                if token:
-                    return token
-        return ""
-
-    def _prepare_auto_auth(self, variables: dict) -> dict:
-        """Perform one discovered login at run time; never expose its token in the UI."""
-        required, login = self._detected_project_auth()
-        if not required or variables.get("TOKEN") or variables.get("ACCESS_TOKEN"):
-            return variables
-        username = str(variables.get("TEST_USERNAME") or variables.get("USERNAME") or "")
-        password = str(variables.get("TEST_PASSWORD") or variables.get("PASSWORD") or "")
-        if not login or not username or not password:
-            raise ValueError("该项目需要认证。请在“项目运行配置”首次填写测试账号和测试密码；之后会自动登录。")
-        response = execute_request("POST", self.base_url.text().strip(), login["path"], {},
-                                   {"username": username, "password": password})
-        if response.status_code < 200 or response.status_code >= 300:
-            raise ValueError(f"自动登录失败（HTTP {response.status_code}）。请检查测试账号、密码或登录接口参数。")
-        try:
-            payload = json.loads(response.body) if isinstance(response.body, str) else response.body
-        except (TypeError, ValueError):
-            payload = {}
-        token = self._find_token(payload) or response.headers.get("authorization", "").removeprefix("Bearer ")
-        if not token:
-            raise ValueError("登录成功但未找到 Token 字段。请在接口资产中补充登录响应定义，或在高级变量中配置 TOKEN。")
-        variables = dict(variables)
-        variables.update({"TOKEN": token, "AUTH_TYPE": "bearer"})
-        return variables
+    def _prepare_auto_auth(self, variables: dict, headers: dict | None = None) -> dict:
+        headers = json.loads(self.headers.toPlainText() or "{}") if headers is None else headers
+        return self._runtime_auth(headers, variables).prepare()
 
     def _dialogue_context(self) -> dict:
         """Build a minimal, local evidence context for the AI conversation."""
@@ -4174,6 +4766,7 @@ class MainWindow(QMainWindow):
 
     def _set_ai_busy(self, busy: bool):
         self._ai_busy = busy
+        self._refresh_activity_indicator()
         for button in (getattr(self, "ai_dialogue_send", None), getattr(self, "quick_ai_send", None)):
             if button:
                 button.setEnabled(not busy)
@@ -4228,6 +4821,7 @@ class MainWindow(QMainWindow):
         self._present_ai_error("AI 对话失败", error)
 
     def closeEvent(self, event):
+        QApplication.instance().removeEventFilter(self)
         if self._ai_cancel_event:
             self._ai_cancel_event.set()
             self._ai_thread_pool.waitForDone(3000)
@@ -4588,10 +5182,12 @@ class MainWindow(QMainWindow):
                 case["workflow_id"] = int(workflow_id)
                 case["source"] = "route_a_workflow"
                 case["workflow_focus"] = definition.get("test_focus", [])
-            self.db.save_test_cases(self.current_project_id, cases)
+            saved = self.db.save_test_cases(self.current_project_id, cases, skip_existing=True)
             self.refresh_cases()
             self.go_to_page(3)
-            self.run_output.setPlainText(f"已根据路线 A 流程和确认范围生成 {len(cases)} 条接口测试用例，请继续人工审核。")
+            self._show_case_generation_message(
+                f"已新增 {len(saved)} 条流程用例草稿，跳过 {len(cases) - len(saved)} 条重复用例。"
+            )
         except Exception as exc:
             QMessageBox.warning(self, "用例生成失败", str(exc))
 
@@ -4688,75 +5284,25 @@ class MainWindow(QMainWindow):
     def execute_workflow(self):
         if not self._require_project():
             return
-        if not self.environment_confirmed.isChecked():
-            QMessageBox.warning(self, "执行被阻止", "请先确认目标是已授权的测试环境。")
-            return
         workflow_id = self.workflow_selector.currentData()
         if not workflow_id:
             QMessageBox.information(self, "提示", "请先选择业务流程")
             return
-        row = self.db.get_workflow(int(workflow_id))
-        if not row:
-            return
-        definition = json.loads(row["definition_json"])
-        if row["review_status"] != "confirmed":
-            QMessageBox.warning(self, "执行被阻止", "流程必须先人工确认")
-            return
-        if any(step.get("kind", "http") in {"http", "side_effect_check"} for step in definition.get("steps", [])) and not self.base_url.text().strip():
-            QMessageBox.warning(self, "执行被阻止", "联合测试包含 API 步骤，请先配置已启动后端的 Base URL。")
-            return
-        self.statusBar().showMessage(
-            f"使用已保存运行配置“{self.env_name.text() or '未命名'}”执行已确认流程。", 4000
-        )
-        connections = self.db.list_db_connections(self.current_project_id)
-        database = None; connection_id = None
-        if connections:
-            connection = connections[-1]
-            connection_id = connection["id"]
-            try:
-                db_config = json.loads(connection.get("config_json") or "{}")
-                if connection.get("secrets_encrypted"):
-                    db_config.update(self.secret_store.decrypt_dict(connection["secrets_encrypted"]))
-                database = create_database_adapter(
-                    connection.get("backend", "sqlite"), connection["target_path"],
-                    bool(connection["read_only"]), db_config,
-                )
-            except Exception as adapter_error:
-                self.workflow_output.setPlainText(f"数据库适配器不可用：{adapter_error}")
-                return
-        if definition.get("state_observations") and database is None:
-            QMessageBox.warning(self, "执行被阻止", "联合测试包含数据库状态验证，请先配置测试数据库连接。")
-            return
         try:
-            variables = json.loads(self.variables.toPlainText() or "{}")
-            fixtures = [
-                json.loads(item["definition_json"]) for item in self.db.list_fixtures(self.current_project_id, int(workflow_id))
-            ]
-            run_id = self.db.create_workflow_run(self.current_project_id, int(workflow_id), connection_id)
-            trace = TraceCollector()
-            execution_definition = {**definition, "run_id": f"workflow_{run_id}"}
-            ledger_path = self.db.path.parent / "reports" / "workflow-artifacts" / str(run_id) / "resource_ledger.json"
-            results, summary = run_workflow(
-                execution_definition, self.base_url.text(), json.loads(self.headers.toPlainText() or "{}"),
-                variables=variables, database=database, fixtures=fixtures, stop_event=getattr(self, "_stop_event", None), trace=trace,
-                ledger_path=ledger_path,
-            )
-            for index, result in enumerate(results, 1):
-                self.db.save_workflow_step_result(run_id, None, int(result.get("step_order", index)), result.get("status", "error"), result)
-            self.db.finish_workflow_run(run_id, summary["status"], summary)
-            trace_row_id = self.db.save_workflow_trace(run_id, trace.to_dict(), summary["status"])
-            self.db.audit_workflow(run_id, "workflow_completed", summary)
-            html_path, json_path = generate_workflow_report(
-                self.db.path.parent / "reports", self.projects.currentText(), row["name"], results, summary,
-                report_type="业务流程报告", route="route_a", environment=self.env_name.text().strip(),
-            )
-            self.db.save_workflow_report(run_id, str(html_path), str(json_path), "业务流程报告", "route_a", self.env_name.text().strip())
-            self.workflow_output.setPlainText(
-                json.dumps({"run_id": run_id, **summary, "results": results}, ensure_ascii=False, indent=2)
-                + f"\n\nTrace：{trace.trace_id}（记录 #{trace_row_id}）\nHTML：{html_path}\nJSON：{json_path}"
+            runtime = {
+                "base_url": self.base_url.text(),
+                "headers": json.loads(self.headers.toPlainText() or "{}"),
+                "variables": json.loads(self.variables.toPlainText() or "{}"),
+            }
+            result = execute_saved_workflow(
+                self.db, self.current_project_id, int(workflow_id), self.env_name.text().strip(), runtime,
+                authorized=self.environment_confirmed.isChecked(),
             )
         except Exception as exc:
             self.workflow_output.setPlainText(f"流程执行失败：{exc}")
+            return
+        self.workflow_output.setPlainText(json.dumps(result, ensure_ascii=False, indent=2))
+        self.statusBar().showMessage("业务流程执行完成，可在工作台查看记录。", 4000)
 
     def select_case_project(self):
         project_id = self.case_project_selector.currentData()
@@ -4812,8 +5358,23 @@ class MainWindow(QMainWindow):
     def delete_project(self):
         if not self.current_project_id:
             return
-        if QMessageBox.question(self, "删除项目", "确定删除当前项目及其接口数据？") == QMessageBox.Yes:
+        if self._confirm_action("删除项目", "确定删除当前项目及其接口数据？"):
             self.db.delete_project(self.current_project_id); self.current_project_id = None; self.refresh_projects()
+
+    def delete_checked_projects(self):
+        project_ids = [int(self.project_table.item(row, 0).data(Qt.UserRole))
+                       for row in range(self.project_table.rowCount())
+                       if self.project_table.item(row, 0).checkState() == Qt.Checked]
+        if not project_ids:
+            QMessageBox.information(self, "提示", "请先勾选需要删除的项目。")
+            return
+        if not self._confirm_action("批量删除项目", f"确定删除 {len(project_ids)} 个项目及其关联资产、任务和报告吗？"):
+            return
+        for project_id in project_ids:
+            self.db.delete_project(project_id)
+        if self.current_project_id in project_ids:
+            self.current_project_id = None
+        self.refresh_projects()
 
     def import_openapi(self):
         if not self.current_project_id:
@@ -5077,7 +5638,11 @@ class MainWindow(QMainWindow):
             for i, row in enumerate(rows):
                 values = (row["method"], row.get("summary") or row["path"], row["path"])
                 for col, value in enumerate(values):
-                    table.setItem(i, col, QTableWidgetItem(str(value)))
+                    item = QTableWidgetItem(str(value))
+                    if col == 0:
+                        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                        item.setCheckState(Qt.Unchecked)
+                    table.setItem(i, col, item)
         finally:
             table.blockSignals(False)
             table.setUpdatesEnabled(True)
@@ -5188,9 +5753,21 @@ class MainWindow(QMainWindow):
 
     def delete_endpoint(self):
         row = self.endpoint_table.currentRow()
-        if row >= 0 and QMessageBox.question(self, "删除接口", "确定删除选中接口？") == QMessageBox.Yes:
+        if row >= 0 and self._confirm_action("删除接口", "确定删除选中接口？"):
             self.db.delete_endpoint(self._endpoint_rows[row]["id"])
             self.refresh_projects(); self.refresh_endpoints()
+
+    def delete_checked_endpoints(self):
+        indexes = [row for row in range(self.endpoint_table.rowCount())
+                   if self.endpoint_table.item(row, 0).checkState() == Qt.Checked]
+        if not indexes:
+            QMessageBox.information(self, "提示", "请先勾选需要删除的接口。")
+            return
+        if not self._confirm_action("批量删除接口", f"确定删除 {len(indexes)} 个接口吗？"):
+            return
+        for row in indexes:
+            self.db.delete_endpoint(self._endpoint_rows[row]["id"])
+        self.refresh_projects(); self.refresh_asset_tree(); self.refresh_endpoints()
 
     def _add_endpoint_operation(self, stage: str, name: str) -> None:
         """Add a visible, removable pre/post action card after a menu choice."""
@@ -5635,7 +6212,8 @@ class MainWindow(QMainWindow):
             self._load_environment(env)
 
     def _load_environment(self, env):
-        self.env_name.setText(env["name"])
+        name = env["name"]
+        self.env_name.setText(name)
         self.base_url.setText(env["base_url"])
         self.headers.setPlainText(env["headers_json"])
         values = json.loads(env.get("variables_json") or "{}")
@@ -5654,6 +6232,16 @@ class MainWindow(QMainWindow):
                 f"environment_authorized:{self.current_project_id}:{env['name']}", "0"
             ) == "1"
             self.environment_confirmed.setChecked(authorized)
+        for selector in (self.env_selector, self.endpoint_debug_environment,
+                         self.case_environment_filter, self.case_run_environment_filter):
+            index = selector.findText(name)
+            if index >= 0:
+                blocked = selector.blockSignals(True)
+                selector.setCurrentIndex(index)
+                if selector is self.env_selector:
+                    selector.setEditText(name)
+                selector.blockSignals(blocked)
+        self._sync_endpoint_url_query()
 
     def _set_validation_log(self, entries: list[tuple[str, str, str]]) -> None:
         """Render a consistently aligned time / check / result validation log."""
@@ -5723,6 +6311,8 @@ class MainWindow(QMainWindow):
     def run_environment_validation(self):
         """Run a safe connectivity check and update the dashboard without making
         any business-data changes."""
+        if self._environment_validation_worker is not None:
+            return
         if not self.current_project_id:
             QMessageBox.information(self, "提示", "请先选择项目")
             return
@@ -5733,8 +6323,38 @@ class MainWindow(QMainWindow):
         endpoint_count = len(self.db.list_endpoints(self.current_project_id))
         started_at = datetime.now()
         self._set_validation_log([(started_at.strftime("%H:%M:%S"), "开始环境校验", "running")])
+        self._environment_validation_context = (self.current_project_id, base_url, endpoint_count, started_at)
+        worker = _EnvironmentValidationWorker(base_url)
+        worker.signals.completed.connect(self._environment_validation_done)
+        self._environment_validation_worker = worker
+        for button in (self.validation_start_button, self.validation_rerun_button):
+            self._show_button_feedback(button, button.text())
+            button.findChild(QTimer, "ButtonLoadingTimer").stop()
+        self._refresh_activity_indicator()
+        self.statusBar().showMessage("环境校验中…")
+        self._ai_thread_pool.start(worker)
+
+    @Slot(object)
+    def _environment_validation_done(self, result):
+        project_id, base_url, endpoint_count, started_at = self._environment_validation_context
         try:
-            result = execute_request("HEAD", base_url, "/", {}, None)
+            if self.current_project_id == project_id and self.base_url.text().strip() == base_url:
+                self._apply_environment_validation(result, base_url, endpoint_count, started_at)
+            else:
+                self.statusBar().showMessage("环境已切换，已忽略上次校验结果。", 4000)
+        finally:
+            self._environment_validation_worker = None
+            self._environment_validation_context = None
+            for button in (self.validation_start_button, self.validation_rerun_button):
+                overlay = button.findChild(QFrame, "ButtonLoadingOverlay")
+                if overlay is not None:
+                    overlay.hide()
+            self._refresh_activity_indicator()
+
+    def _apply_environment_validation(self, result, base_url: str, endpoint_count: int, started_at: datetime):
+        try:
+            if isinstance(result, Exception):
+                raise result
             self._validation_response_detail = {
                 "request": {
                     "method": "HEAD",
@@ -5923,23 +6543,169 @@ class MainWindow(QMainWindow):
         except ValueError as exc:
             QMessageBox.warning(self, "配置错误", str(exc))
 
+    def _show_endpoint_trials(self):
+        from testpilot.ui.endpoint_trials import EndpointTrialDialog
+
+        index = self.endpoint_table.currentRow()
+        if not self.current_project_id or not 0 <= index < len(getattr(self, "_endpoint_rows", [])):
+            QMessageBox.information(self, "选择接口", "请先选择要试跑的接口。")
+            return
+        project_id = self.current_project_id
+        endpoint = self._endpoint_rows[index]
+        def build_cases(row=None):
+            body, content_type = self._endpoint_body_payload()
+            path, query, headers = self._endpoint_request_overrides()
+            request = {
+                "method": self.method.currentText(), "path": path, "query": query,
+                "headers": headers, "body": body, "content_type": content_type,
+            }
+            if row is not None:
+                baseline = generate_cases([endpoint], "正向", request_defaults=request)[0]["request"]
+                request = bind_request_data(baseline, row)
+            return generate_cases([endpoint], "正向、负向、边界", request_defaults=request)
+
+        try:
+            cases = build_cases()
+        except (TypeError, ValueError) as exc:
+            QMessageBox.warning(self, "无法准备数据", str(exc))
+            return
+
+        def make_worker(selected):
+            if not self.environment_confirmed.isChecked():
+                raise ValueError("请先在环境与鉴权中确认目标为授权的测试环境。")
+            base_url = self.base_url.text().strip()
+            address = urlparse(base_url)
+            if address.scheme not in {"http", "https"} or not address.netloc:
+                raise ValueError("请先填写有效的测试环境 Base URL。")
+            path = selected[0]["request"]["path"]
+            if any(urlparse(case["request"]["path"].lstrip("/")).scheme for case in selected):
+                raise ValueError("接口路径应相对于当前测试环境的 Base URL。")
+            common_headers = json.loads(self.headers.toPlainText() or "{}")
+            variables = json.loads(self.variables.toPlainText() or "{}")
+            if not isinstance(common_headers, dict) or not isinstance(variables, dict):
+                raise ValueError("环境 Headers 和变量必须是 JSON 对象。")
+            variables = self._prepare_auto_auth(variables, common_headers)
+            label = f"{selected[0]['request']['method']} {path} 参数试跑"
+            run_id = self.db.create_run(
+                project_id, label=label, environment=self.env_name.text().strip(),
+                planned_total=len(selected),
+            )
+            worker = _CaseRunWorker(selected, base_url, common_headers, variables, Event(), 1)
+
+            def archive(results, summary):
+                for result in results:
+                    self.db.save_result(run_id, None, result)
+                self.db.finish_run(run_id, summary)
+
+            worker.signals.completed.connect(archive)
+            worker.signals.failed.connect(
+                lambda error: self.db.finish_run(run_id, {"error": str(error)}, status="failed")
+            )
+            return worker
+
+        def save_drafts(selected):
+            saved = self.db.save_test_cases(project_id, selected, skip_existing=True)
+            self.refresh_cases()
+            return len(saved)
+
+        def choose_template():
+            names = [item["name"] for item in list_data_templates(self.db, project_id)]
+            if not names:
+                self._edit_data_templates()
+                names = [item["name"] for item in list_data_templates(self.db, project_id)]
+                if not names:
+                    return None
+            name, accepted = QInputDialog.getItem(dialog, "使用数据模板", "项目数据模板", names, 0, False)
+            if not accepted:
+                return None
+            runtime = self._runtime_settings()
+            rows = prepare_data_rows(
+                self.db, project_id, self.env_name.text().strip(), name,
+                runtime=runtime, authorized=self.environment_confirmed.isChecked(),
+            )
+            identifiers = [row["data_id"] for row in rows]
+            identifier, accepted = QInputDialog.getItem(dialog, "选择数据行", "数据标识", identifiers, 0, False)
+            if accepted:
+                return build_cases(next(row for row in rows if row["data_id"] == identifier)), f"{name} / {identifier}"
+            return None
+
+        dialog = EndpointTrialDialog(self, cases, make_worker, save_drafts, choose_template=choose_template)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _runtime_settings(self) -> dict:
+        return {
+            "base_url": self.base_url.text().strip(),
+            "headers": json.loads(self.headers.toPlainText() or "{}"),
+            "variables": json.loads(self.variables.toPlainText() or "{}"),
+        }
+
+    def _edit_auth_profile(self):
+        try:
+            variables = self._runtime_settings()["variables"]
+            keys = ("AUTH_TYPE", "AUTH_LOGIN_PATH", "AUTH_LOGIN_BODY", "AUTH_TOKEN_PATH")
+            profile = {key: variables[key] for key in keys if key in variables}
+            text, accepted = QInputDialog.getMultiLineText(
+                self, "鉴权配置",
+                "可填写 AUTH_TYPE、AUTH_LOGIN_PATH、AUTH_LOGIN_BODY、AUTH_TOKEN_PATH。账号和密码使用当前环境的测试账号。",
+                json.dumps(profile, ensure_ascii=False, indent=2),
+            )
+            if not accepted:
+                return
+            profile = json.loads(text)
+            if not isinstance(profile, dict) or set(profile) - set(keys):
+                raise ValueError("请填写仅包含上述鉴权字段的 JSON 对象。")
+            if any(not isinstance(value, dict if key == "AUTH_LOGIN_BODY" else str) for key, value in profile.items()):
+                raise ValueError("登录请求体需要 JSON 对象，其余字段需要字符串。")
+            variables = {key: value for key, value in variables.items() if key not in keys}
+            self.variables.setPlainText(json.dumps({**variables, **profile}, ensure_ascii=False, indent=2))
+            self.statusBar().showMessage("鉴权配置已更新，请保存当前环境。", 5000)
+        except (ValueError, TypeError) as exc:
+            QMessageBox.warning(self, "鉴权配置无效", str(exc))
+
+    def _edit_data_templates(self):
+        if not self._require_project():
+            return
+        project_id = self.current_project_id
+        template = [{
+            "name": "示例数据",
+            "rows": [{"data_id": "DEMO-001", "keyword": "测试设备"}],
+        }]
+        text, accepted = QInputDialog.getMultiLineText(
+            self, "项目数据模板", "保存具名数据行，可配置 GET 取数条件和字段提取。接口调试与 UI 用例均可使用。",
+            json.dumps(list_data_templates(self.db, project_id) or template, ensure_ascii=False, indent=2),
+        )
+        if not accepted:
+            return
+        try:
+            save_data_templates(self.db, project_id, json.loads(text))
+        except (ValueError, TypeError) as exc:
+            QMessageBox.warning(self, "数据模板无效", str(exc))
+            return
+        self.statusBar().showMessage("项目数据模板已保存。", 4000)
+
     def send_request(self):
         if not self.environment_confirmed.isChecked():
             QMessageBox.warning(self, "执行被阻止", "请先确认目标是已授权的测试环境。")
             return
         try:
             headers = json.loads(self.headers.toPlainText() or "{}")
+            variables = json.loads(self.variables.toPlainText() or "{}")
             body, content_type = self._endpoint_body_payload()
             request_path, query, extra_headers = self._endpoint_request_overrides()
             headers.update(extra_headers)
-            result = execute_request(
-                self.method.currentText(), self.base_url.text(), request_path, headers, body,
+            client = self._runtime_auth(headers, variables)
+            configured = any(variables.get(key) for key in (
+                "AUTH_TYPE", "AUTH_LOGIN_PATH", "TEST_USERNAME", "TOKEN", "ACCESS_TOKEN",
+            ))
+            result = client.request(
+                self.method.currentText(), request_path, body=body, authenticate=configured,
                 params=query, content_type=content_type,
             )
             self._last_request_result = result
             self.response.setPlainText(json.dumps({
                 "status_code": result.status_code, "elapsed_ms": result.elapsed_ms,
-                "headers": result.headers, "body": result.body,
+                "headers": redact(result.headers), "body": result.body,
             }, ensure_ascii=False, indent=2))
             if hasattr(self, "endpoint_response_meta"):
                 payload_size = len(json.dumps(result.body, ensure_ascii=False).encode("utf-8"))
@@ -5950,35 +6716,25 @@ class MainWindow(QMainWindow):
             QMessageBox.critical(self, "请求失败", str(exc))
 
     def verify_environment_login(self):
-        """Check the discovered login endpoint without exposing a password or token."""
         if not self.environment_confirmed.isChecked():
             QMessageBox.warning(self, "执行被阻止", "请先确认目标是已授权的测试环境。")
             return
-        username, password = self.auth_username.text().strip(), self.auth_password.text()
-        if not username or not password:
-            QMessageBox.warning(self, "缺少认证信息", "请先填写并保存测试账号与测试密码。")
-            return
-        _, login = self._detected_project_auth()
-        login_path = str((login or {}).get("path") or "/auth/login")
         try:
-            result = execute_request("POST", self.base_url.text(), login_path, {}, {"username": username, "password": password})
-            self._last_request_result = result
-            self.response.setPlainText(json.dumps({
-                "login_path": login_path,
-                "status_code": result.status_code,
-                "elapsed_ms": result.elapsed_ms,
-                "body": result.body,
-            }, ensure_ascii=False, indent=2))
-            if hasattr(self, "endpoint_response_meta"):
-                self.endpoint_response_meta.setText(
-                    f"状态：{result.status_code}    耗时：{result.elapsed_ms} ms    登录验证"
-                )
-            if 200 <= result.status_code < 300:
-                self.statusBar().showMessage("登录验证完成；响应中的 Token 已自动脱敏。", 4000)
-            else:
-                QMessageBox.warning(self, "登录验证失败", f"HTTP {result.status_code}，请查看下方脱敏响应。")
-        except Exception as exc:
-            QMessageBox.critical(self, "登录验证失败", str(exc))
+            variables = json.loads(self.variables.toPlainText() or "{}")
+            _, login = self._detected_project_auth()
+            variables.update({
+                "TEST_USERNAME": self.auth_username.text().strip(),
+                "TEST_PASSWORD": self.auth_password.text(),
+                "AUTH_LOGIN_PATH": variables.get("AUTH_LOGIN_PATH") or (login or {}).get("path") or "/auth/login",
+                "AUTH_TYPE": "bearer",
+            })
+            variables.pop("TOKEN", None)
+            variables.pop("ACCESS_TOKEN", None)
+            self._runtime_auth({}, variables).prepare()
+            self.response.setPlainText("登录验证通过，已从响应中提取 Token。")
+            self.statusBar().showMessage("登录验证通过。", 4000)
+        except (ValueError, TypeError) as exc:
+            QMessageBox.warning(self, "登录验证失败", str(exc))
 
     def save_request_as_case(self):
         """Turn an authorised debugging request into an editable draft case."""
@@ -6004,15 +6760,251 @@ class MainWindow(QMainWindow):
             }
             self.db.save_test_cases(self.current_project_id, [definition])
             self.refresh_projects(); self.refresh_cases()
-            self.statusBar().showMessage("已保存为草稿用例；请在“用例生成与执行”审核后执行。", 5000)
+            self.statusBar().showMessage("已保存为草稿用例，请在用例库审核。", 5000)
         except (ValueError, json.JSONDecodeError) as exc:
             QMessageBox.warning(self, "无法保存用例", str(exc))
+
+    def _case_tab_changed(self, index: int):
+        self.case_drawer.setVisible(index == 0 and self._case_drawer_open)
+        if index == 1 and self.current_project_id:
+            self.refresh_case_runs()
+
+    def _toggle_case_drawer(self):
+        self._case_drawer_open = not self._case_drawer_open
+        self.case_drawer.setVisible(self.case_tabs.currentIndex() == 0 and self._case_drawer_open)
+
+    def _toggle_selected_scenarios(self):
+        self._case_only_selected_scenarios = not getattr(self, "_case_only_selected_scenarios", False)
+        for checks in self.case_scenario_checks.values():
+            for option in checks:
+                option.setVisible(not self._case_only_selected_scenarios or option.isChecked())
+
+    def _reset_case_scenarios(self):
+        for category, names, selected in CASE_SCENARIOS:
+            for index, option in enumerate(self.case_scenario_checks[category]):
+                option.setChecked(index in selected)
+        self._update_case_scenario_count()
+
+    def _update_case_scenario_count(self, *_):
+        selected = 0
+        total = 0
+        for category, checks in self.case_scenario_checks.items():
+            checked = sum(option.isChecked() for option in checks)
+            self.case_scenario_headers[category].setText(f"{checked}/{len(checks)}")
+            selected += checked; total += len(checks)
+        self.case_drawer_selected.setText(f"已选 {selected} / {total}")
+        endpoints = self._case_scope_endpoints() if hasattr(self, "case_module_filter") and self.current_project_id else []
+        estimate = len(endpoints) * selected
+        self.case_drawer_generate.setText(f"生成 {estimate} 条候选用例" if estimate else "生成候选用例")
+        if getattr(self, "_case_only_selected_scenarios", False):
+            for checks in self.case_scenario_checks.values():
+                for option in checks:
+                    option.setVisible(option.isChecked())
+
+    def _case_instruction_changed(self):
+        value = self.instruction.toPlainText()
+        if len(value) > 500:
+            self.instruction.blockSignals(True)
+            self.instruction.setPlainText(value[:500])
+            self.instruction.blockSignals(False)
+            value = value[:500]
+        self.case_requirement_counter.setText(f"{len(value)}/500")
+        self.case_requirement_summary.setText(
+            f"本次要求：{value.replace(chr(10), '、')}" if value.strip()
+            else "本次要求：选择场景并输入补充要求"
+        )
+
+    def _save_case_requirement(self):
+        if not self._require_project():
+            return
+        selected = [option.text() for checks in self.case_scenario_checks.values()
+                    for option in checks if option.isChecked()]
+        payload = {
+            "instruction": self.instruction.toPlainText(),
+            "scenarios": selected,
+            "attachment": getattr(self, "_case_attachment_path", ""),
+        }
+        self.db.set_setting(f"case_requirements:{self.current_project_id}", json.dumps(payload, ensure_ascii=False))
+        self.statusBar().showMessage("生成要求已保存。", 4000)
+
+    def _load_case_requirement(self):
+        if not hasattr(self, "case_scenario_checks"):
+            return
+        raw = self.db.get_setting(f"case_requirements:{self.current_project_id}") if self.current_project_id else ""
+        try:
+            payload = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            payload = {}
+        self.instruction.setPlainText(str(payload.get("instruction") or ""))
+        if "scenarios" in payload:
+            selected = set(payload["scenarios"])
+            for checks in self.case_scenario_checks.values():
+                for option in checks:
+                    option.setChecked(option.text() in selected)
+        else:
+            self._reset_case_scenarios()
+        self._case_attachment_path = str(payload.get("attachment") or "")
+        self.case_attachment_label.setText(Path(self._case_attachment_path).name if self._case_attachment_path else "")
+        self._update_case_scenario_count()
+
+    def _attach_case_requirement(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "选择需求图片", "", "图片 (*.png *.jpg *.jpeg *.webp);;所有文件 (*)"
+        )
+        if not path:
+            return
+        self._case_attachment_path = path
+        self.case_attachment_label.setText(Path(path).name)
+        QMessageBox.information(
+            self, "图片已附加", "图片路径会随要求保存，当前用例生成仅处理文字；请在补充要求中写明图片中的测试重点。"
+        )
+
+    def _refresh_case_environment_filters(self):
+        if not hasattr(self, "case_environment_filter"):
+            return
+        envs = self.db.list_environments(self.current_project_id) if self.current_project_id else []
+        current = self.env_name.text().strip() if hasattr(self, "env_name") else ""
+        for selector in (self.case_environment_filter, self.case_run_environment_filter):
+            selector.blockSignals(True); selector.clear()
+            for env in envs:
+                selector.addItem(env["name"], env["name"])
+            index = selector.findText(current)
+            selector.setCurrentIndex(index if index >= 0 else 0 if envs else -1)
+            selector.blockSignals(False)
+
+    def _case_environment_selected(self, *_):
+        selector = self.sender()
+        if selector is None or not self.current_project_id:
+            return
+        name = selector.currentText().strip()
+        env = next((row for row in self.db.list_environments(self.current_project_id)
+                    if row["name"] == name), None)
+        if env is None:
+            return
+        self._load_environment(env)
+
+    def select_case_run_project(self):
+        project_id = self.case_run_project_selector.currentData()
+        index = self.projects.findData(project_id)
+        if index >= 0 and self.projects.currentIndex() != index:
+            self.projects.setCurrentIndex(index)
+
+    def _reset_case_page(self, *_):
+        self._case_page_index = 0
+        self.refresh_cases()
+
+    def _change_case_page(self, direction: int):
+        self._case_page_index = max(0, getattr(self, "_case_page_index", 0) + direction)
+        self.refresh_cases()
+
+    def _filter_case_groups(self, query: str):
+        tree = self.case_group_tree
+        query = query.strip().lower()
+        for index in range(tree.topLevelItemCount()):
+            item = tree.topLevelItem(index)
+            parent_match = bool(query and query in item.text(0).lower())
+            children_match = False
+            for child_index in range(item.childCount()):
+                child = item.child(child_index)
+                visible = not query or parent_match or query in child.text(0).lower()
+                child.setHidden(not visible)
+                children_match |= visible
+            item.setHidden(bool(query and not parent_match and not children_match))
+            if query and children_match:
+                item.setExpanded(True)
+
+    def _case_group_changed(self, item, _previous):
+        key = item.data(0, Qt.UserRole) if item else "all"
+        if key in {"module:", "tag:"}:
+            return
+        self._case_group_key = key
+        self._reset_case_page()
+
+    def _case_group_clicked(self, item, _column):
+        if item is None:
+            return
+        if item.data(0, Qt.UserRole) in {"module:", "tag:"}:
+            item.setExpanded(not item.isExpanded())
+            self.case_group_tree.viewport().update()
+
+    def _show_case_generation_options(self):
+        menu = QMenu(self.case_generation_options)
+        menu.addAction("预览测试计划", self.preview_plan)
+        menu.addAction("编辑选中用例", self.edit_case)
+        menu.addAction("复制选中用例", self.copy_case)
+        menu.addAction("删除当前用例", self.delete_case)
+        menu.exec(self.case_generation_options.mapToGlobal(self.case_generation_options.rect().bottomLeft()))
+
+    def _show_case_generation_history(self):
+        self._case_group_key = "all"
+        for control in (self.case_search, self.case_review_status,
+                        self.case_priority_filter, self.case_risk_filter):
+            control.blockSignals(True)
+            if isinstance(control, QLineEdit):
+                control.clear()
+            else:
+                control.setCurrentIndex(0)
+            control.blockSignals(False)
+        self._case_page_index = 0
+        self.refresh_cases()
+        self.statusBar().showMessage("已显示当前项目保存的全部生成用例。", 4000)
+
+    def _new_case_run(self):
+        if not self._require_project():
+            return
+        name, accepted = QInputDialog.getText(self, "新建执行", "任务名称", text="接口回归测试")
+        if not accepted or not name.strip():
+            return
+        self._pending_case_run_name = name.strip()
+        cases = [case for case in self.db.list_test_cases(self.current_project_id)
+                 if case["review_status"] == "confirmed"]
+        self._start_case_run(cases, "已确认用例")
+
+    def _show_case_run_actions(self):
+        menu = QMenu(self.case_run_more_button)
+        menu.addAction("查看测试报告", lambda: self.go_to_page(4))
+        menu.addAction("重跑失败用例", self.rerun_failed_cases)
+        menu.addAction("重跑当前任务", self._rerun_selected_case_run)
+        menu.addAction("设置执行并发", self._configure_case_workers)
+        menu.exec(self.case_run_more_button.mapToGlobal(self.case_run_more_button.rect().bottomLeft()))
+
+    def _configure_case_workers(self):
+        workers, accepted = QInputDialog.getInt(
+            self, "执行并发", "下次执行的并发数", self.max_workers.value(), 1, 32
+        )
+        if accepted:
+            self.max_workers.setValue(workers)
+
+    def _rerun_selected_case_run(self):
+        item = self.case_run_history.currentItem()
+        run_id = item.data(0, Qt.UserRole) if item else None
+        if run_id is None:
+            return
+        case_ids = {row["case_id"] for row in self.db.get_run_results(run_id) if row["case_id"] is not None}
+        cases = [case for case in self.db.list_test_cases(self.current_project_id)
+                 if case["id"] in case_ids and case["review_status"] == "confirmed"]
+        self._start_case_run(cases, "重跑任务")
+
+    def _case_result_tab_changed(self, _index: int):
+        self._refresh_case_result_table()
+
+    def _reset_case_result_page(self, *_):
+        self._case_result_page_index = 0
+        self._refresh_case_result_table()
+
+    def _change_case_result_page(self, direction: int):
+        self._case_result_page_index = max(0, getattr(self, "_case_result_page_index", 0) + direction)
+        self._refresh_case_result_table()
+    def _show_case_generation_message(self, message: str):
+        self.case_tabs.setCurrentIndex(0)
+        self.case_plan_output.setPlainText(message)
+        self.case_plan_output.setVisible(True)
 
     def preview_plan(self):
         if not self._require_project():
             return
         plan = generate_plan(self._case_scope_endpoints(), self.instruction.toPlainText())
-        self.run_output.setPlainText(json.dumps(plan, ensure_ascii=False, indent=2))
+        self._show_case_generation_message(json.dumps(plan, ensure_ascii=False, indent=2))
 
     def generate_test_cases(self):
         if not self._require_project():
@@ -6021,7 +7013,15 @@ class MainWindow(QMainWindow):
         if not endpoints:
             QMessageBox.information(self, "提示", "请先导入接口")
             return
+        selected_scenarios = {category: [option.text() for option in checks if option.isChecked()]
+                              for category, checks in self.case_scenario_checks.items()}
+        selected_scenarios = {key: value for key, value in selected_scenarios.items() if value}
+        if not selected_scenarios:
+            QMessageBox.information(self, "提示", "请至少选择一个生成场景。")
+            return
         instruction = self.instruction.toPlainText().strip()
+        scenario_text = "；".join(f"{category}：{'、'.join(options)}" for category, options in selected_scenarios.items())
+        instruction = "；".join(filter(None, (instruction, "优先覆盖" + scenario_text)))
         rule_cases = generate_cases(endpoints, instruction)
         plan = generate_plan(endpoints, instruction, rule_cases)
         warning = ""
@@ -6053,13 +7053,13 @@ class MainWindow(QMainWindow):
                         self.ollama_model.text().strip(),
                     )
                 prompt = json.dumps(
-                    {"instruction": instruction, "deterministic_plan": plan,
-                     "endpoints": [json.loads(x["definition_json"]) for x in endpoints]},
+                    {"instruction": instruction, "selected_scenarios": selected_scenarios,
+                     "deterministic_plan": plan, "endpoints": [json.loads(x["definition_json"]) for x in endpoints]},
                     ensure_ascii=False,
                 )
                 generated = provider.generate_structured(
                     "你是接口测试设计器。只基于给定接口 Schema 和用户输入的测试方向生成草稿用例，不执行请求，"
-                    "不得杜撰路径或字段。应覆盖适用的正向、负向、边界值与安全性场景；"
+                    "不得杜撰路径或字段。应优先覆盖用户选中的适用场景；"
                     "负向用例使用接口实际约束，破坏性与安全性用例必须保持 draft。",
                     prompt, TEST_GENERATION_SCHEMA,
                 )
@@ -6076,35 +7076,646 @@ class MainWindow(QMainWindow):
             except Exception as exc:
                 cases = rule_cases
                 warning = f"\nAI 生成暂不可用，已自动改用本地 Schema 规则：{exc}"
-        self.db.save_test_cases(self.current_project_id, cases)
+        saved = self.db.save_test_cases(self.current_project_id, cases, skip_existing=True)
         self.refresh_projects(); self.refresh_cases(); self.go_to_page(3)
-        self.run_output.setPlainText(
-            f"已按输入方向生成 {len(cases)} 条草稿用例，请检查后确认。"
+        self._show_case_generation_message(
+            f"已新增 {len(saved)} 条草稿用例，跳过 {len(cases) - len(saved)} 条重复用例。请检查后确认。"
             f"\n覆盖方向：{'；'.join(plan['test_types']) or '正向功能'}{warning}"
         )
 
-    def refresh_cases(self):
-        rows = self.db.list_test_cases(self.current_project_id) if self.current_project_id else []
-        selected_module = self.case_module_filter.currentData() if hasattr(self, "case_module_filter") else None
-        if selected_module is not None:
-            rows = [
-                row for row in rows
-                if json.loads(row["definition_json"]).get("module", "未分组") == selected_module
-            ]
-        table = self.case_table
-        table.setUpdatesEnabled(False)
-        table.blockSignals(True)
-        try:
-            self._case_rows = rows; table.setRowCount(len(rows))
-            for index, row in enumerate(rows):
-                definition = json.loads(row["definition_json"])
-                values = (row["id"], row["name"], row["priority"], row["review_status"], definition.get("risk", "low"))
-                for column, value in enumerate(values):
-                    table.setItem(index, column, QTableWidgetItem(str(value)))
-        finally:
-            table.blockSignals(False)
-            table.setUpdatesEnabled(True)
+    def refresh_cases(self, *_):
+        if not hasattr(self, "case_table"):
+            return
+        all_rows = self.db.list_test_cases(self.current_project_id) if self.current_project_id else []
+        definitions = {row["id"]: json.loads(row["definition_json"]) for row in all_rows}
+        self._case_definitions = definitions
+        runs = self.db.list_runs(self.current_project_id)[:20] if self.current_project_id else []
+        latest = {}
+        failed_ids = set()
+        for run in runs:
+            for result in self.db.get_run_results(run["id"]):
+                case_id = result["case_id"]
+                if case_id is not None and case_id not in latest:
+                    latest[case_id] = (str(run["started_at"])[:16], result["status"])
+                if run == runs[0] and result["status"] in {"failed", "error"}:
+                    failed_ids.add(case_id)
+        self._case_latest_results = latest
 
+        group_counts = {
+            "all": len(all_rows),
+            "draft": sum(row["review_status"] == "draft" for row in all_rows),
+            "confirmed": sum(row["review_status"] == "confirmed" for row in all_rows),
+            "failed": sum(row["id"] in failed_ids for row in all_rows),
+        }
+        module_counts = {}
+        tag_counts = {}
+        for row in all_rows:
+            definition = definitions[row["id"]]
+            module = str(definition.get("module") or "未分组")
+            module_counts[module] = module_counts.get(module, 0) + 1
+            for tag in definition.get("tags") or []:
+                if tag:
+                    tag_counts[str(tag)] = tag_counts.get(str(tag), 0) + 1
+        tree = self.case_group_tree
+        current_key = getattr(self, "_case_group_key", "all")
+        expanded_groups = {
+            tree.topLevelItem(index).data(0, Qt.UserRole)
+            for index in range(tree.topLevelItemCount())
+            if tree.topLevelItem(index).isExpanded()
+        }
+        tree.blockSignals(True); tree.clear(); tree.setColumnCount(1)
+        choices = (
+            ("全部用例", "all"), ("待审核", "draft"),
+            ("已确认", "confirmed"), ("执行失败", "failed"),
+        )
+        items = {}
+        for title, key in choices:
+            item = QTreeWidgetItem(tree, [title])
+            item.setData(0, Qt.UserRole, key)
+            item.setData(0, Qt.UserRole + 1, group_counts[key])
+            item.setIcon(0, case_group_icon(key))
+            items[key] = item
+        for title, mapping, prefix, icon_kind, child_icon in (
+            ("按接口", module_counts, "module:", "module", "endpoint"),
+            ("按标签", tag_counts, "tag:", "tag", "child_tag"),
+        ):
+            parent = QTreeWidgetItem(tree, [title])
+            parent.setData(0, Qt.UserRole, prefix)
+            parent.setIcon(0, case_group_icon(icon_kind))
+            parent.setExpanded(prefix in expanded_groups or current_key.startswith(prefix))
+            for name, count in sorted(mapping.items()):
+                item = QTreeWidgetItem(parent, [name])
+                item.setData(0, Qt.UserRole, prefix + name)
+                item.setData(0, Qt.UserRole + 1, count)
+                item.setIcon(0, case_group_icon(child_icon))
+                items[prefix + name] = item
+        tree.setColumnWidth(0, tree.viewport().width())
+        self._case_group_key = current_key if current_key in items else "all"
+        current_key = self._case_group_key
+        tree.setCurrentItem(items[current_key])
+        tree.blockSignals(False)
+        self._filter_case_groups(self.case_group_search.text())
+
+        module_filter = self.case_module_filter.currentData()
+        search = self.case_search.text().strip().lower()
+        review = self.case_review_status.currentText()
+        priority = self.case_priority_filter.currentText()
+        risk = self.case_risk_filter.currentText()
+        risk_values = {"高风险": "high", "中风险": "medium", "低风险": "low"}
+        rows = []
+        for row in all_rows:
+            definition = definitions[row["id"]]
+            module = str(definition.get("module") or "未分组")
+            tags = [str(tag) for tag in definition.get("tags") or []]
+            request = definition.get("request") or {}
+            if module_filter is not None and module != module_filter:
+                continue
+            if current_key == "draft" and row["review_status"] != "draft":
+                continue
+            if current_key == "confirmed" and row["review_status"] != "confirmed":
+                continue
+            if current_key == "failed" and row["id"] not in failed_ids:
+                continue
+            if current_key.startswith("module:") and module != current_key[7:]:
+                continue
+            if current_key.startswith("tag:") and current_key[4:] not in tags:
+                continue
+            if search and search not in (row["name"] + " " + str(request.get("path") or "")).lower():
+                continue
+            if review != "全部状态" and row["review_status"] != {"待审核": "draft", "已确认": "confirmed", "已归档": "archived"}.get(review):
+                continue
+            if priority != "优先级" and row["priority"] != priority:
+                continue
+            if risk != "风险" and definition.get("risk", "low") != risk_values.get(risk):
+                continue
+            rows.append(row)
+        page_size = self.case_page_size.currentData() or 10
+        pages = max(1, (len(rows) + page_size - 1) // page_size)
+        self._case_page_index = min(getattr(self, "_case_page_index", 0), pages - 1)
+        first = self._case_page_index * page_size
+        self._case_rows = rows[first:first + page_size]
+        self.case_generation_count.setText(f"最近生成 {len(all_rows)} 条")
+        self.case_page_count.setText(f"共 {len(rows)} 条")
+        self.case_page_label.setText(str(self._case_page_index + 1))
+        self.case_previous_page.setEnabled(self._case_page_index > 0)
+        self.case_next_page.setEnabled(self._case_page_index + 1 < pages)
+
+        table = self.case_table
+        table.setUpdatesEnabled(False); table.blockSignals(True)
+        table.setRowCount(len(self._case_rows))
+        for index, row in enumerate(self._case_rows):
+            definition = definitions[row["id"]]
+            request = definition.get("request") or {}
+            method = str(request.get("method") or "")
+            path = str(request.get("path") or "")
+            tags = [str(tag) for tag in definition.get("tags") or []]
+            kind = ("安全" if "安全性" in tags else "边界值" if "边界值" in tags
+                    else "异常" if "负向" in tags else "功能")
+            status = {"draft": "● 待审核", "confirmed": "● 已确认", "archived": "● 已归档"}.get(
+                row["review_status"], row["review_status"]
+            )
+            last_run = latest.get(row["id"], ("—", ""))[0]
+            values = ("", str(row["id"]), f"{row['name']}\n{method}  {path}",
+                      kind, str(row["priority"]), status, last_run, "")
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if column == 0:
+                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                    item.setCheckState(Qt.Unchecked)
+                if column == 4 and value == "P0":
+                    item.setForeground(QColor("#e5484d"))
+                if column == 5:
+                    item.setForeground(QColor("#168a61" if row["review_status"] == "confirmed" else "#db8100"))
+                table.setItem(index, column, item)
+            action = QWidget(); action_layout = QHBoxLayout(action)
+            action_layout.setContentsMargins(0, 0, 0, 0); action_layout.setSpacing(2)
+            view = QPushButton("查看"); view.setObjectName("CaseLinkButton")
+            view.clicked.connect(lambda _=False, i=index: self._case_row_action(i, "view"))
+            run = QPushButton("运行"); run.setObjectName("CaseLinkButton")
+            run.clicked.connect(lambda _=False, i=index: self._case_row_action(i, "run"))
+            more = QPushButton("⋯"); more.setObjectName("CaseLinkButton")
+            more.clicked.connect(lambda _=False, i=index: self._case_row_more(i))
+            action_layout.addWidget(view); action_layout.addWidget(run); action_layout.addWidget(more)
+            table.setCellWidget(index, 7, action)
+            table.setRowHeight(index, 48)
+        table.blockSignals(False); table.setUpdatesEnabled(True)
+        table.horizontalHeader().sync_selection()
+        self._update_case_scenario_count()
+        self.refresh_case_runs()
+
+    def _checked_case_indexes(self) -> list[int]:
+        return [row for row in range(self.case_table.rowCount())
+                if self.case_table.item(row, 0).checkState() == Qt.Checked]
+
+    def _update_case_library_run_label(self, count: int):
+        button = self.case_library_run
+        label = f"▶  运行勾选用例（{count}）" if count else "▶  运行已确认用例"
+        if button.text() != label:
+            button.setText(label)
+            overlay = button.findChild(_ButtonLoadingOverlay, "ButtonLoadingOverlay")
+            if overlay is not None:
+                overlay.hide()
+
+    def _run_cases_from_library(self):
+        if self._checked_case_indexes():
+            self.run_selected_cases()
+        else:
+            self.run_confirmed_cases()
+
+    def _case_row_more(self, row: int):
+        self.case_table.setCurrentCell(row, 2)
+        menu = QMenu(self.case_table)
+        menu.addAction("编辑用例", self.edit_case)
+        menu.addAction("复制用例", self.copy_case)
+        menu.addAction("删除用例", self.delete_case)
+        menu.exec(self.case_table.viewport().mapToGlobal(self.case_table.visualItemRect(self.case_table.item(row, 7)).bottomRight()))
+
+    def _case_row_action(self, row: int, action: str):
+        if row < 0 or row >= len(self._case_rows):
+            return
+        self.case_table.setCurrentCell(row, 2)
+        if action == "view":
+            self.edit_case()
+        elif action == "run":
+            case = self._case_rows[row]
+            if case["review_status"] != "confirmed":
+                QMessageBox.information(self, "执行前检查", "请先审核确认此用例。")
+                return
+            self._start_case_run([case], "单条用例")
+    @staticmethod
+    def _case_run_status_text(row: dict, summary: dict) -> str:
+        if row["status"] == "running":
+            return "运行中"
+        if row["status"] == "failed":
+            return "已停止" if summary.get("stopped") else "失败"
+        if summary.get("failed") or summary.get("error"):
+            return "部分失败"
+        return "已完成"
+
+    def refresh_case_runs(self, *_):
+        if not hasattr(self, "case_run_history"):
+            return
+        selected = self.case_run_history.currentItem()
+        selected_id = selected.data(0, Qt.UserRole) if selected else None
+        rows = self.db.list_runs(self.current_project_id) if self.current_project_id else []
+        self._case_run_rows = {row["id"]: row for row in rows}
+        task_terms = self.case_run_search.text().lower().split()
+        global_terms = self.case_run_global_search.text().lower().split()
+        case_names = self.db.list_run_case_names(self.current_project_id) if global_terms and rows else {}
+        status_filter = self.case_run_status_filter.currentData()
+        tree = self.case_run_history
+        tree.blockSignals(True); tree.clear()
+        groups = {}
+        today = datetime.now().date()
+        for row in rows:
+            summary = json.loads(row.get("summary_json") or "{}")
+            run_id = row["id"]
+            label = str(row.get("label") or "接口回归测试")
+            identifier = f"RUN-{str(row['started_at'])[:10].replace('-', '')}-{run_id:03d}"
+            haystack = f"{label} {identifier} {run_id}".lower()
+            if any(term not in haystack for term in task_terms):
+                continue
+            global_haystack = " ".join((haystack, *case_names.get(run_id, []))).lower()
+            if any(term not in global_haystack for term in global_terms):
+                continue
+            status = self._case_run_status_text(row, summary)
+            status_group = {"运行中": "running", "已完成": "completed", "已停止": "stopped"}.get(status, "failed")
+            if status_filter and status_group != status_filter:
+                continue
+            date_text = str(row["started_at"])[:10]
+            try:
+                day = datetime.fromisoformat(date_text).date()
+                gap = (today - day).days
+                group_name = "今天" if gap == 0 else "昨天" if gap == 1 else "近7天" if 1 < gap < 7 else date_text
+            except ValueError:
+                group_name = date_text
+            if group_name not in groups:
+                group = QTreeWidgetItem(tree, [group_name])
+                group.setFlags(group.flags() & ~Qt.ItemIsSelectable)
+                group.setFirstColumnSpanned(True)
+                group.setExpanded(True)
+                groups[group_name] = group
+            live = run_id == self._case_run_id and self._case_run_worker is not None
+            if live:
+                done = len(getattr(self, "_case_live_results", []))
+            elif isinstance(summary.get("error"), str):
+                # 历史版本将任务级错误文本保存在用例错误计数字段。
+                done = len(self.db.get_run_results(run_id))
+            else:
+                done = sum(int(summary.get(key) or 0) for key in ("passed", "failed", "error", "skipped"))
+            total = self._case_run_total if live else int(summary.get("total") or row.get("planned_total") or done)
+            item = QTreeWidgetItem(groups[group_name], [""])
+            item.setData(0, Qt.UserRole, run_id)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(0, Qt.Unchecked)
+            item.setSizeHint(0, QSize(0, 70))
+            card = QFrame(); card.setObjectName("CaseHistoryItem")
+            line = QHBoxLayout(card); line.setContentsMargins(8, 5, 8, 5); line.setSpacing(7)
+            dot = QLabel("●"); dot.setObjectName("CaseHistoryDot")
+            dot.setStyleSheet(f"color: {'#1677e8' if live else '#e5484d' if status in {'失败', '已停止'} else '#e88a00' if status == '部分失败' else '#168a61'};")
+            line.addWidget(dot)
+            text = QVBoxLayout(); text.setContentsMargins(0, 0, 0, 0); text.setSpacing(3)
+            headline = QHBoxLayout(); headline.setSpacing(6)
+            headline.addWidget(QLabel(label, objectName="CaseHistoryTitle"), 1)
+            badge = QLabel(status); badge.setObjectName("CaseHistoryBadge")
+            badge.setProperty("runStatus", "partial" if status == "部分失败" else row["status"])
+            headline.addWidget(badge)
+            headline.addWidget(QLabel(f"{done} / {total}", objectName="CaseHistoryCount"))
+            text.addLayout(headline)
+            text.addWidget(QLabel(f"#{identifier} · {str(row['started_at'])[11:16]}", objectName="CaseHistoryMeta"))
+            line.addLayout(text, 1)
+            card.setAttribute(Qt.WA_TransparentForMouseEvents)
+            tree.setItemWidget(item, 1, card)
+            if selected_id == run_id:
+                tree.setCurrentItem(item)
+        if tree.currentItem() is None:
+            for group in groups.values():
+                if group.childCount():
+                    tree.setCurrentItem(group.child(0))
+                    break
+        tree.blockSignals(False)
+        self._show_selected_case_run(tree.currentItem(), None)
+
+    def delete_checked_case_runs(self):
+        tree = self.case_run_history
+        run_ids = [int(group.child(index).data(0, Qt.UserRole))
+                   for group_index in range(tree.topLevelItemCount())
+                   for group in [tree.topLevelItem(group_index)]
+                   for index in range(group.childCount())
+                   if group.child(index).checkState(0) == Qt.Checked]
+        if not run_ids:
+            QMessageBox.information(self, "提示", "请先勾选需要删除的执行任务。")
+            return
+        if any(self._case_run_rows[run_id]["status"] == "running" for run_id in run_ids):
+            QMessageBox.warning(self, "无法删除", "选中项包含运行中的任务，请等待任务结束。")
+            return
+        if not self._confirm_action("批量删除执行任务", f"确定删除 {len(run_ids)} 个执行任务及其报告和结果索引吗？"):
+            return
+        self.db.delete_test_runs(self.current_project_id, run_ids)
+        self.refresh_case_runs(); self.refresh_reports()
+
+    def _show_selected_case_run(self, item, _previous):
+        run_id = item.data(0, Qt.UserRole) if item else None
+        row = getattr(self, "_case_run_rows", {}).get(run_id)
+        if row is None:
+            self.case_run_title.setText("选择运行任务查看结果")
+            self.case_run_identifier.clear(); self.case_run_status_badge.clear()
+            self.case_run_status_badge.hide()
+            self.case_run_meta.setText("当前项目暂无匹配的运行记录")
+            self.case_run_count.setText("已执行  0 / 0")
+            self.case_run_percent.setText("0%")
+            self.run_progress.setValue(0)
+            for label in self.case_run_stats.values():
+                label.setText("0")
+            self.case_run_duration.setText("—"); self.case_run_average.setText("—")
+            self.case_stop_button.setEnabled(False); self.case_run_rerun_button.setEnabled(False)
+            self.run_output.clear(); self.case_config_view.clear()
+            self._display_case_results = []
+            self._refresh_case_result_table()
+            return
+        live = run_id == self._case_run_id and self._case_run_worker is not None
+        summary = json.loads(row.get("summary_json") or "{}")
+        if live:
+            results = list(getattr(self, "_case_live_results", []))
+            total = self._case_run_total
+        else:
+            results = [json.loads(result["result_json"]) for result in self.db.get_run_results(run_id)]
+            total = int(summary.get("total") or row.get("planned_total") or len(results))
+        definitions = {case["id"]: json.loads(case["definition_json"])
+                       for case in self.db.list_test_cases(self.current_project_id)}
+        for result in results:
+            definition = definitions.get(result.get("case_id"), {})
+            result.setdefault("priority", definition.get("priority", "P1"))
+            result.setdefault("risk", definition.get("risk", "low"))
+            result.setdefault("request", definition.get("request") or {})
+        done = len(results)
+        counts = {key: sum(result.get("status") == key for result in results)
+                  for key in ("passed", "failed", "error", "skipped")}
+        status = self._case_run_status_text(row, summary)
+        label = str(row.get("label") or "接口回归测试")
+        identifier = f"RUN-{str(row['started_at'])[:10].replace('-', '')}-{run_id:03d}"
+        if getattr(self, "_case_result_run_id", None) != run_id:
+            self._case_result_page_index = 0
+            self._expanded_case_result = None
+        self._case_result_run_id = run_id
+        self.case_run_title.setText(label)
+        self.case_run_identifier.setText(f"#{identifier}")
+        self.case_run_status_badge.setText(f"◆  {status}")
+        self.case_run_status_badge.show()
+        self.case_run_status_badge.setProperty("runStatus", "partial" if status == "部分失败" else row["status"])
+        self.case_run_status_badge.style().unpolish(self.case_run_status_badge)
+        self.case_run_status_badge.style().polish(self.case_run_status_badge)
+        environment = row.get("environment") or self.env_name.text().strip() or "未指定环境"
+        workers = row.get("workers") or 1
+        self.case_run_meta.setText(
+            f"{environment}  ·  {total} 条用例  ·  并发 {workers}  ·  发起人 本地用户  ·  {str(row['started_at'])[11:16]} 开始"
+        )
+        self.case_run_count.setText(f"已执行  {done} / {total}")
+        percent = round(done * 100 / total) if total else 0
+        self.case_run_percent.setText(f"{percent}%")
+        self.run_progress.setValue(percent)
+        self.case_run_stats["passed"].setText(str(counts["passed"]))
+        self.case_run_stats["failed"].setText(str(counts["failed"] + counts["error"]))
+        self.case_run_stats["skipped"].setText(str(counts["skipped"]))
+        self.case_run_stats["pending"].setText(str(max(0, total - done)))
+        try:
+            start = datetime.fromisoformat(str(row["started_at"]))
+            end = datetime.fromisoformat(str(row["finished_at"])) if row.get("finished_at") else datetime.now(timezone.utc).replace(tzinfo=None)
+            seconds = max(0, int((end - start).total_seconds()))
+            duration = f"{seconds // 60}m {seconds % 60:02d}s"
+        except ValueError:
+            duration = "—"
+        self.case_run_duration.setText(duration)
+        elapsed = [int(result.get("elapsed_ms") or 0) for result in results if result.get("elapsed_ms") is not None]
+        self.case_run_average.setText(f"{round(sum(elapsed) / len(elapsed))}ms" if elapsed else "—")
+        self.case_stop_button.setEnabled(live)
+        self.case_run_rerun_button.setEnabled(not live and bool(results))
+        self.case_result_tabs.setTabText(0, f"用例结果  {len(results)}")
+        self.case_result_tabs.setTabText(1, f"失败项  {counts['failed'] + counts['error']}")
+        self.case_console_status.setText(f"{status} · 已输出 {len(results)} 条结果")
+        self.case_config_view.setPlainText(
+            f"任务名称：{label}\n运行 ID：{identifier}\n项目：{self.projects.currentText()}\n"
+            f"运行环境：{environment}\n并发数：{workers}\n用例总数：{total}"
+        )
+        display_results = list(results)
+        if live:
+            completed_by_case = {}
+            for result in results:
+                completed_by_case.setdefault(result.get("case_id"), []).append(result)
+            display_results = []
+            pending_index = 0
+            for case in self._case_run_cases:
+                completed = completed_by_case.pop(case["id"], [])
+                if completed:
+                    display_results.extend(completed)
+                    continue
+                definition = definitions.get(case["id"], {})
+                display_results.append({
+                    "case_id": case["id"], "name": case["name"],
+                    "status": "running" if pending_index < workers else "queued",
+                    "request": definition.get("request") or {},
+                    "priority": case["priority"], "risk": definition.get("risk", "low"),
+                    "elapsed_ms": None, "assertions": [],
+                })
+                pending_index += 1
+            for remaining in completed_by_case.values():
+                display_results.extend(remaining)
+        self._display_case_results = display_results
+        if live:
+            lines = [f"正在执行 {done}/{total} 条用例"]
+            lines.extend(f"{result.get('status', 'unknown')} · {result.get('name', '用例')}" for result in results)
+            self.run_output.setPlainText("\n".join(lines))
+        else:
+            cached = getattr(self, "_case_completed_log", "") if run_id == self._case_run_id else ""
+            self.run_output.setPlainText(cached or json.dumps(summary, ensure_ascii=False, indent=2))
+        self._refresh_case_result_table()
+    def _refresh_case_result_table(self, *_):
+        if not hasattr(self, "case_result_table"):
+            return
+        query = self.case_result_search.text().strip().lower()
+        status = self.case_result_status.currentData()
+        priority = self.case_result_priority.currentText()
+        risk = self.case_result_risk.currentText()
+        risks = {"高风险": "high", "中风险": "medium", "低风险": "low"}
+        filtered = []
+        for result in getattr(self, "_display_case_results", []):
+            request = result.get("request") or {}
+            if status and result.get("status") != status:
+                continue
+            if priority != "优先级" and result.get("priority", "P1") != priority:
+                continue
+            if risk != "风险" and result.get("risk", "low") != risks.get(risk):
+                continue
+            if self.case_result_abnormal.isChecked() and result.get("status") not in {"failed", "error"}:
+                continue
+            haystack = f"{result.get('name', '')} {request.get('method', '')} {request.get('path', '')} {result.get('status', '')}".lower()
+            if query and query not in haystack:
+                continue
+            filtered.append(result)
+        if self.case_result_group.isChecked():
+            filtered.sort(key=lambda result: str((result.get("request") or {}).get("path") or ""))
+        page_size = self.case_result_page_size.currentData() or 10
+        pages = max(1, (len(filtered) + page_size - 1) // page_size)
+        self._case_result_page_index = min(getattr(self, "_case_result_page_index", 0), pages - 1)
+        first = self._case_result_page_index * page_size
+        visible = filtered[first:first + page_size]
+        failures = [result for result in filtered if result.get("status") in {"failed", "error"}]
+        if getattr(self, "_expanded_case_result", None) is None and failures:
+            first_failure = failures[0]
+            self._expanded_case_result = (first_failure.get("case_id"), first_failure.get("name"))
+        self.case_result_count.setText(f"共 {len(filtered)} 条")
+        self.case_result_page_label.setText(str(self._case_result_page_index + 1))
+        self.case_result_previous.setEnabled(self._case_result_page_index > 0)
+        self.case_result_next.setEnabled(self._case_result_page_index + 1 < pages)
+        self._render_case_result_rows(self.case_result_table, visible)
+        self._render_case_result_rows(self.case_failed_table, failures)
+
+    def _render_case_result_rows(self, table: QTableWidget, results: list[dict]):
+        expanded = getattr(self, "_expanded_case_result", None)
+        detail_index = next(
+            (index for index, result in enumerate(results)
+             if result.get("status") in {"failed", "error"}
+             and (result.get("case_id"), result.get("name")) == expanded),
+            None,
+        )
+        table.blockSignals(True); table.setUpdatesEnabled(False)
+        table.setRowCount(0)
+        table.setRowCount(len(results) + (1 if detail_index is not None else 0))
+        row_map = {}
+        for index, result in enumerate(results):
+            row_index = index + (1 if detail_index is not None and index > detail_index else 0)
+            row_map[row_index] = result
+            request = result.get("request") or {}
+            method = str(request.get("method") or "").upper()
+            path = str(request.get("path") or "")
+            assertions = result.get("assertions") or []
+            passed = sum(bool(assertion.get("passed")) for assertion in assertions)
+            values = (
+                "", "", "",
+                str(result.get("status_code") or "—"),
+                f"{passed} / {len(assertions)}" if assertions else "—",
+                f"{result.get('elapsed_ms', 0)}ms" if result.get("elapsed_ms") is not None else "—",
+                str(result.get("retry_count") or 0),
+                "查看    ⋯",
+            )
+            for column, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                if result.get("status") in {"failed", "error"}:
+                    item.setBackground(QColor("#fff3f5"))
+                if column == 0:
+                    item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                    item.setCheckState(Qt.Unchecked)
+                if column in (3, 4) and result.get("status") in {"failed", "error"}:
+                    item.setForeground(QColor("#e5484d"))
+                if column == 7:
+                    item.setForeground(QColor("#1677e8"))
+                table.setItem(row_index, column, item)
+            status_cell = QWidget()
+            status_cell.setAttribute(Qt.WA_TransparentForMouseEvents)
+            status_layout = QHBoxLayout(status_cell)
+            status_layout.setContentsMargins(0, 0, 0, 0)
+            status_icon = CaseStatusIcon(str(result.get("status") or "queued"))
+            status_layout.addWidget(status_icon, 0, Qt.AlignCenter)
+            table.setCellWidget(row_index, 1, status_cell)
+            case_cell = QWidget()
+            case_layout = QVBoxLayout(case_cell); case_layout.setContentsMargins(6, 2, 2, 2); case_layout.setSpacing(0)
+            case_layout.addWidget(QLabel(str(result.get("name") or "未命名用例"), objectName="CaseResultName"))
+            request_row = QHBoxLayout(); request_row.setContentsMargins(0, 0, 0, 0); request_row.setSpacing(5)
+            if method:
+                method_label = QLabel(method); method_label.setObjectName("CaseMethodBadge")
+                palette = {"GET": ("#e9f8f0", "#168a61"), "POST": ("#fff3e7", "#dc7500"),
+                           "DELETE": ("#fff0f0", "#d9363e")}.get(method, ("#eef3fb", "#416a9b"))
+                method_label.setStyleSheet(
+                    f"background:{palette[0]}; color:{palette[1]}; border:1px solid {palette[1]};"
+                    "border-radius:3px; padding:0 4px; font-size:11px;"
+                )
+                request_row.addWidget(method_label)
+            request_row.addWidget(QLabel(path, objectName="CaseResultPath"), 1)
+            case_layout.addLayout(request_row)
+            table.setCellWidget(row_index, 2, case_cell)
+            table.setRowHeight(row_index, 45)
+        if detail_index is not None:
+            result = results[detail_index]
+            detail_row = detail_index + 1
+            table.setSpan(detail_row, 0, 1, 8)
+            panel = QFrame(); panel.setObjectName("CaseFailureDetail")
+            panel_layout = QVBoxLayout(panel); panel_layout.setContentsMargins(14, 7, 14, 8); panel_layout.setSpacing(5)
+            header = QHBoxLayout()
+            detail_tabs = QTabBar(); detail_tabs.setObjectName("CaseFailureTabBar")
+            detail_tabs.setExpanding(False)
+            for caption in ("断言", "请求", "响应"):
+                detail_tabs.addTab(caption)
+            header.addWidget(detail_tabs, 1)
+            show = QPushButton("查看详情"); show.setObjectName("CaseGhostButton")
+            show.clicked.connect(lambda _=False, value=result: self._show_case_result_dialog(value))
+            retry = QPushButton("仅重跑此用例"); retry.setObjectName("CasePrimaryButton")
+            retry.clicked.connect(lambda _=False, value=result: self._rerun_single_case_result(value))
+            header.addWidget(show); header.addWidget(retry)
+            panel_layout.addLayout(header)
+            assertions = [item for item in result.get("assertions") or [] if not item.get("passed")]
+            message = result.get("error") or next(
+                (str(item.get("message") or item.get("error") or "") for item in assertions if item), ""
+            )
+            if not message and assertions:
+                first_assertion = assertions[0]
+                expected = first_assertion.get("expected", "—")
+                actual = first_assertion.get("actual", result.get("status_code", "—"))
+                message = (f"预期状态码 {expected}，实际返回 {actual}"
+                           if first_assertion.get("type") == "status_code"
+                           else f"预期 {expected}，实际 {actual}")
+            panel_layout.addWidget(QLabel(f"断言失败：{message or '断言未通过'}", objectName="CaseFailureMessage"))
+            detail_stack = QStackedWidget()
+            assertion_table = QTableWidget(1, 4)
+            assertion_table.setObjectName("CaseAssertionTable")
+            assertion_table.setHorizontalHeaderLabels(["断言类型", "期望值", "实际值", "响应消息"])
+            assertion_table.verticalHeader().hide()
+            assertion_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+            assertion_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+            assertion_table.setSelectionMode(QAbstractItemView.NoSelection)
+            assertion_table.setShowGrid(True)
+            assertion = assertions[0] if assertions else {}
+            values = (
+                str(assertion.get("type") or "断言"),
+                str(assertion.get("expected", "—")),
+                str(assertion.get("actual", result.get("status_code", "—"))),
+                str(result.get("response_message") or assertion.get("message") or "—"),
+            )
+            for column, value in enumerate(values):
+                cell = QTableWidgetItem(value)
+                if column in (1, 2):
+                    cell.setForeground(QColor("#df3c46"))
+                assertion_table.setItem(0, column, cell)
+            detail_stack.addWidget(assertion_table)
+            request_view = QTextEdit(); request_view.setReadOnly(True)
+            request_view.setObjectName("CaseFailurePayload")
+            request_view.setPlainText(json.dumps(result.get("request") or {}, ensure_ascii=False, indent=2))
+            detail_stack.addWidget(request_view)
+            response_view = QTextEdit(); response_view.setReadOnly(True)
+            response_view.setObjectName("CaseFailurePayload")
+            response_view.setPlainText(json.dumps({
+                "status_code": result.get("status_code"), "body": result.get("response_body", result.get("body")),
+                "headers": result.get("response_headers"),
+            }, ensure_ascii=False, indent=2))
+            detail_stack.addWidget(response_view)
+            detail_tabs.currentChanged.connect(detail_stack.setCurrentIndex)
+            detail_stack.setFixedHeight(54)
+            panel_layout.addWidget(detail_stack)
+            table.setCellWidget(detail_row, 0, panel)
+            table.setRowHeight(detail_row, 132)
+        self._case_result_row_maps[id(table)] = row_map
+        table.blockSignals(False); table.setUpdatesEnabled(True)
+
+    def _case_result_cell_clicked(self, row: int, column: int):
+        table = self.sender()
+        result = getattr(self, "_case_result_row_maps", {}).get(id(table), {}).get(row)
+        if result is None:
+            return
+        if column == 7:
+            self._show_case_result_dialog(result)
+            return
+        if column in {1, 2, 3, 4, 5, 6} and result.get("status") in {"failed", "error"}:
+            key = (result.get("case_id"), result.get("name"))
+            self._expanded_case_result = False if getattr(self, "_expanded_case_result", None) == key else key
+            self._refresh_case_result_table()
+
+    def _show_case_result_dialog(self, result: dict):
+        dialog = CaseResultDialog(result, self)
+        dialog.exec()
+        dialog.deleteLater()
+
+    def _rerun_single_case_result(self, result: dict):
+        case_id = result.get("case_id")
+        case = next((item for item in self.db.list_test_cases(self.current_project_id)
+                     if item["id"] == case_id and item["review_status"] == "confirmed"), None)
+        if case is None:
+            QMessageBox.information(self, "提示", "原用例已删除或尚未确认，无法重跑。")
+            return
+        self._start_case_run([case], "失败用例")
+
+    def _show_case_result_detail(self, row, column, _previous_row, _previous_column):
+        result = getattr(self, "_case_result_row_maps", {}).get(id(self.case_result_table), {}).get(row)
+        if result and column == 7:
+            self._show_case_result_dialog(result)
     def _case_scope_endpoints(self):
         rows = self.db.list_endpoints(self.current_project_id) if self.current_project_id else []
         selected_module = self.case_module_filter.currentData() if hasattr(self, "case_module_filter") else None
@@ -6113,14 +7724,13 @@ class MainWindow(QMainWindow):
         return rows
 
     def confirm_cases(self):
-        selected = sorted({x.row() for x in self.case_table.selectedItems()})
+        selected = self._checked_case_indexes()
         if not selected:
-            QMessageBox.information(self, "提示", "请先选择用例")
+            QMessageBox.information(self, "提示", "请先勾选需要确认的用例。")
             return
         high_risk = any(json.loads(self._case_rows[i]["definition_json"]).get("risk") == "high" for i in selected)
-        if high_risk and QMessageBox.question(
-            self, "高风险确认", "选中用例包含新增、修改或删除类请求。确认目标是授权测试环境并允许执行？"
-        ) != QMessageBox.Yes:
+        if high_risk and not self._confirm_action("高风险确认", "选中用例包含新增、修改或删除类请求。确认目标是授权测试环境并允许执行？"
+        ):
             return
         for index in selected:
             self.db.update_case_status(self._case_rows[index]["id"], "confirmed")
@@ -6156,11 +7766,24 @@ class MainWindow(QMainWindow):
         self.refresh_cases()
 
     def delete_case(self):
-        selected = sorted({item.row() for item in self.case_table.selectedItems()}, reverse=True)
-        if selected and QMessageBox.question(self, "删除用例", f"确定删除 {len(selected)} 条用例？") == QMessageBox.Yes:
-            for row in selected:
-                self.db.delete_test_case(self._case_rows[row]["id"])
+        row = self.case_table.currentRow()
+        if 0 <= row < len(self._case_rows):
+            case = self._case_rows[row]
+            if not self._confirm_action("删除用例", f"确定删除「{case['name']}」吗？"):
+                return
+            self.db.delete_test_case(case["id"])
             self.refresh_cases()
+
+    def delete_checked_cases(self):
+        indexes = self._checked_case_indexes()
+        if not indexes:
+            QMessageBox.information(self, "提示", "请先勾选需要删除的用例。")
+            return
+        if not self._confirm_action("批量删除用例", f"确定删除 {len(indexes)} 条用例吗？"):
+            return
+        for row in indexes:
+            self.db.delete_test_case(self._case_rows[row]["id"])
+        self.refresh_cases()
 
     def run_confirmed_cases(self):
         if not self._require_project():
@@ -6175,7 +7798,7 @@ class MainWindow(QMainWindow):
         self._start_case_run(cases, "已确认用例")
 
     def run_selected_cases(self):
-        selected = sorted({item.row() for item in self.case_table.selectedItems()})
+        selected = self._checked_case_indexes()
         if not selected:
             QMessageBox.information(self, "提示", "请先在用例列表中选择需要执行的用例")
             return
@@ -6216,7 +7839,7 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "执行前检查", str(exc))
             return None
         try:
-            variables = self._prepare_auto_auth(variables)
+            variables = self._prepare_auto_auth(variables, headers)
         except ValueError as exc:
             QMessageBox.warning(self, "自动认证未完成", str(exc))
             return None
@@ -6228,9 +7851,21 @@ class MainWindow(QMainWindow):
     def _start_case_run(self, cases: list[dict], label: str):
         checked = self._validate_case_run(cases, label)
         if not checked:
+            self._pending_case_run_name = ""
             return
         headers, variables = checked
-        self._case_run_id = self.db.create_run(self.current_project_id)
+        self._case_run_total = sum(max(1, len(json.loads(case["definition_json"]).get("data_sets") or [])) for case in cases)
+        run_name = getattr(self, "_pending_case_run_name", "") or (
+            "接口回归测试" if label == "已确认用例" else f"{label}执行"
+        )
+        self._pending_case_run_name = ""
+        environment = self.env_name.text().strip()
+        self._case_run_context = self.projects.currentText(), environment
+        self._case_run_id = self.db.create_run(
+            self.current_project_id, label=run_name,
+            environment=environment,
+            workers=self.max_workers.value(), planned_total=self._case_run_total,
+        )
         self._case_run_cases = cases
         self._stop_event = Event()
         self._case_run_completed = 0
@@ -6241,33 +7876,60 @@ class MainWindow(QMainWindow):
         worker.signals.completed.connect(self._case_run_completed_handler)
         worker.signals.failed.connect(self._case_run_failed)
         self._case_run_worker = worker
+        self._case_live_results = []
+        self._case_completed_log = ""
+        self.case_result_search.clear()
+        for selector in (self.case_result_status, self.case_result_priority, self.case_result_risk):
+            selector.setCurrentIndex(0)
+        self.case_result_abnormal.setChecked(False)
+        self.case_result_group.setChecked(False)
+        self._case_result_page_index = 0
+        self.case_tabs.setCurrentIndex(1)
+        self.case_run_history.setCurrentItem(None)
+        self.refresh_case_runs()
+        self._refresh_activity_indicator()
         self._ai_thread_pool.start(worker)
 
     def _case_run_progressed(self, result: dict):
         self._case_run_completed += 1
-        total = len(self._case_run_cases)
-        self.run_progress.setValue(round(self._case_run_completed * 100 / total))
+        self._case_live_results.append(result)
+        self.refresh_case_runs()
         self.statusBar().showMessage(f"正在执行：{result.get('name', '用例')} → {result.get('status', 'unknown')}")
 
     def _case_run_completed_handler(self, results: list[dict], summary: dict):
         try:
             for result in results:
                 self.db.save_result(self._case_run_id, result.get("case_id"), result)
-            self.db.finish_run(self._case_run_id, summary)
-            project_name = self.projects.currentText()
+            self.db.finish_run(self._case_run_id, summary, status="failed" if summary.get("stopped") else "completed")
+            project_name, environment = self._case_run_context
             html_path, json_path = generate_report(self.db.path.parent / "reports", project_name, results, summary,
-                                                   report_type="接口契约报告", route="route_b", environment=self.env_name.text().strip())
-            self.db.save_report(self._case_run_id, str(html_path), str(json_path), "接口契约报告", "route_b", self.env_name.text().strip())
+                                                   report_type="接口契约报告", route="route_b", environment=environment)
+            self.db.save_report(self._case_run_id, str(html_path), str(json_path), "接口契约报告", "route_b", environment)
             self._last_failed_case_ids = [item["case_id"] for item in results if item.get("status") in {"failed", "error"} and item.get("case_id")]
             self.run_output.setPlainText(json.dumps(summary, ensure_ascii=False, indent=2) + f"\n\nHTML：{html_path}\nJSON：{json_path}")
             self.refresh_reports()
+            self._case_completed_log = self.run_output.toPlainText()
         finally:
             self._case_run_worker = None
-            self.statusBar().showMessage("测试执行完成。", 5000)
+            self.refresh_case_runs()
+            self._refresh_activity_indicator()
+            self.statusBar().showMessage("测试执行已停止。" if summary.get("stopped") else "测试执行完成。", 5000)
 
     def _case_run_failed(self, error: Exception):
         self.run_output.setPlainText(f"执行失败：{error}")
+        self._case_completed_log = self.run_output.toPlainText()
+        for result in self._case_live_results:
+            self.db.save_result(self._case_run_id, result.get("case_id"), result)
+        summary = {
+            "total": self._case_run_total,
+            **{key: sum(result.get("status") == key for result in self._case_live_results)
+               for key in ("passed", "failed", "error", "skipped")},
+            "message": str(error),
+        }
+        self.db.finish_run(self._case_run_id, summary, status="failed")
         self._case_run_worker = None
+        self.refresh_case_runs()
+        self._refresh_activity_indicator()
         QMessageBox.critical(self, "执行失败", str(error))
 
     def stop_run(self):
@@ -6277,89 +7939,419 @@ class MainWindow(QMainWindow):
 
     def refresh_reports(self):
         rows = []
-        if self.current_project_id:
-            rows.extend(
-                {
-                    **row,
-                    "report_type": row.get("report_type") or "接口契约报告",
-                    "report_name": self.projects.currentText(),
-                    "status": row.get("status") or "completed",
-                    "started_at": row.get("started_at") or row.get("created_at") or "",
-                    "finished_at": row.get("finished_at") or "",
-                }
-                for row in self.db.list_reports(self.current_project_id)
-            )
-            rows.extend(
-                {
-                    **row,
-                    "report_type": row.get("report_type") or "业务流程报告",
-                    "report_name": row.get("workflow_name", "业务流程"),
-                    "status": row.get("status") or "completed",
-                    "started_at": row.get("started_at") or row.get("created_at") or "",
-                    "finished_at": row.get("finished_at") or "",
-                }
-                for row in self.db.list_workflow_reports(self.current_project_id)
-            )
-            # 证据报告不隶属于一次 test_run，本身没有 status/started_at 字段；
-            # 统一为可展示的已完成记录，兼容已有本地数据库。
-            def evidence_row(row: dict) -> dict:
+        for project in self.db.list_projects():
+            project_id = int(project["id"])
+            project_name = str(project["name"])
+            ui_project = project["mode"] == "ui_automation"
+            modules_by_run = {} if ui_project else self.db.list_report_modules(project_id)
+            sources = [("evidence", item) for item in self.db.list_evidence_reports(project_id)]
+            if ui_project:
+                sources.extend(("ui", self._ui_history_row(run)) for run in self.db.list_runner_runs(project_id)
+                               if (run["manifest"].get("metadata") or {}).get("kind") == "ui")
+            else:
+                api_reports = self.db.list_reports(project_id)
+                workflow_reports = self.db.list_workflow_reports(project_id)
+                sources.extend(("api", item) for item in api_reports)
+                sources.extend(("workflow", item) for item in workflow_reports)
+                reported_api = {item["run_id"] for item in api_reports}
+                reported_workflow = {item["workflow_run_id"] for item in workflow_reports}
+                workflow_names = {item["id"]: item["name"] for item in self.db.list_workflows(project_id)}
+                sources.extend(("api_run", {**item, "run_id": item["id"], "report_name": item.get("label")})
+                               for item in self.db.list_runs(project_id) if item["id"] not in reported_api)
+                sources.extend(("workflow_run", {**item, "workflow_run_id": item["id"],
+                                                 "workflow_name": workflow_names.get(item["workflow_id"])})
+                               for item in self.db.list_workflow_runs(project_id) if item["id"] not in reported_workflow)
+            for source_kind, source in sources:
+                row = dict(source)
                 try:
-                    evidence_summary = json.loads(row.get("summary_json") or "{}")
+                    summary = json.loads(row.get("summary_json") or "{}")
                 except (TypeError, ValueError):
-                    evidence_summary = {}
-                return {
-                    **row,
-                    "report_name": self.projects.currentText(),
-                    "run_id": row.get("id", ""),
-                    "status": evidence_summary.get("status") or "completed",
-                    "started_at": row.get("started_at") or row.get("created_at") or "",
-                    "finished_at": row.get("finished_at") or "",
-                }
-            rows.extend(evidence_row(row) for row in self.db.list_evidence_reports(self.current_project_id))
-            rows.sort(key=lambda item: item.get("started_at") or item.get("created_at") or "", reverse=True)
+                    summary = {}
+                if not isinstance(summary, dict):
+                    summary = {}
+                default_type = "业务流程" if source_kind == "workflow_run" else "接口运行"
+                report_type = str(row.get("report_type") or default_type)
+                run_id = row.get("run_id")
+                modules = modules_by_run.get(int(run_id), []) if source_kind in {"api", "api_run"} and run_id is not None else []
+                if not modules:
+                    value = summary.get("modules") or summary.get("module") or []
+                    modules = [value] if isinstance(value, str) else value if isinstance(value, list) else []
+                module_names = [str(item) for item in modules if item] or ["未关联模块"]
+                module_name = "、".join(module_names)
+                raw_status = str(row.get("status") or summary.get("status") or "completed").lower()
+                failed = summary.get("failed", summary.get("failures", 0))
+                try:
+                    has_failures = int(failed) > 0
+                except (TypeError, ValueError):
+                    has_failures = bool(failed)
+                if summary.get("stopped") or raw_status in {"cancelled", "canceled", "stopped", "skipped"}:
+                    status = "已停止"
+                elif raw_status in {"failed", "error", "failure"} or (
+                    raw_status in {"completed", "passed"} and (has_failures or summary.get("error"))
+                ):
+                    status = "失败"
+                elif raw_status in {"running", "queued", "pending"}:
+                    status = "运行中"
+                elif raw_status == "blocked":
+                    status = "受阻"
+                elif raw_status in {"inconclusive", "unknown"}:
+                    status = "待核实"
+                else:
+                    status = "通过"
+                started = str(row.get("started_at") or row.get("created_at") or "")
+                finished = str(row.get("finished_at") or "")
+                duration = "—"
+                if started and finished:
+                    try:
+                        elapsed = int((datetime.fromisoformat(finished) - datetime.fromisoformat(started)).total_seconds())
+                        if elapsed >= 0:
+                            duration = f"{elapsed // 60}分{elapsed % 60}秒"
+                    except (TypeError, ValueError):
+                        pass
+                name = str(
+                    row.get("workflow_name") or row.get("report_name") or summary.get("report_name") or summary.get("title")
+                    or (f"{project_name} · {report_type}")
+                )
+                rows.append({
+                    **row, "source_kind": source_kind, "project_id": project_id, "project_name": project_name,
+                    "module_name": module_name, "module_names": module_names, "report_type": report_type,
+                    "report_name": name, "display_status": status,
+                    "test_type": (
+                        "UI 自动化" if source_kind == "ui" or row.get("route") == "ui_automation"
+                        else "业务流程" if source_kind in {"workflow", "workflow_run"}
+                        else "接口测试" if source_kind in {"api", "api_run"} else "其他"
+                    ),
+                    "started_at": started, "finished_at": finished,
+                    "duration": duration, "runner_name": str(summary.get("runner") or "—"),
+                    "run_count": int(summary.get("run_count") or 1),
+                    "run_id": run_id if run_id is not None else row.get("workflow_run_id") or row.get("id"),
+                })
+        rows.sort(key=lambda item: item["started_at"], reverse=True)
+        self._report_all_rows = rows
+        for control, default, key in (
+            (self.report_project_filter, "全部项目", "project_name"),
+            (self.report_environment_filter, "全部环境", "environment"),
+        ):
+            selected = control.currentText()
+            values = {row[key] for row in rows if row.get(key)}
+            control.blockSignals(True)
+            control.clear()
+            control.addItems([default, *sorted(values)])
+            if selected in values:
+                control.setCurrentText(selected)
+            control.blockSignals(False)
+        counts = {name: 0 for name in self.report_stat_values}
+        counts["全部记录"] = len(rows)
+        for row in rows:
+            status = row["display_status"]
+            if status in counts:
+                counts[status] += 1
+        for name, label in self.report_stat_values.items():
+            label.setText(str(counts[name]))
+        self._apply_report_filters()
+
+    @staticmethod
+    def _ui_history_row(run: dict) -> dict:
+        result = run["result"]
+        summary = dict(result.get("summary") or {})
+        summary["runner"] = run["runner_name"]
+        if isinstance(result.get("artifacts"), dict):
+            summary["artifacts"] = result["artifacts"]
+        if result.get("error"):
+            summary["error"] = result["error"]
+        failures = [item for item in result.get("cases") or [] if item.get("status") in {"failed", "error", "blocked"}]
+        if failures:
+            failure = failures[0]
+            summary["首个失败用例"] = failure.get("name") or failure.get("case_id")
+            summary["数据标识"] = failure.get("data_id") or failure.get("data_row")
+            summary["失败信息"] = failure.get("error")
+        root = Path(run["artifacts_dir"]) if run.get("artifacts_dir") else None
+        return {
+            **run, "report_type": "UI 自动化报告",
+            "report_name": (run["manifest"].get("metadata") or {}).get("task_name") or run["run_key"],
+            "environment": run.get("environment_name") or run["manifest"].get("environment_id"),
+            "summary_json": json.dumps(summary, ensure_ascii=False),
+            "html_path": str(root / "report.html") if root else "",
+            "json_path": str(root / "result.json") if root else "",
+        }
+
+    def _reset_report_filters(self):
+        for control in (
+            self.report_project_filter, self.report_environment_filter,
+            self.report_status_filter, self.report_time_filter, self.report_type_filter,
+        ):
+            control.setCurrentIndex(0)
+        self.report_keyword_filter.clear()
+        self._apply_report_filters()
+
+    def _apply_report_filters(self, *_):
+        rows = getattr(self, "_report_all_rows", [])
+        choices = (
+            (self.report_project_filter.currentText(), "全部项目", "project_name"),
+            (self.report_environment_filter.currentText(), "全部环境", "environment"),
+            (self.report_status_filter.currentText(), "全部状态", "display_status"),
+            (self.report_type_filter.currentText(), "全部类型", "test_type"),
+        )
+        for selected, default, key in choices:
+            if selected != default:
+                rows = [row for row in rows if row.get(key) == selected]
+        keyword = self.report_keyword_filter.text().strip().casefold()
+        if keyword:
+            rows = [row for row in rows if keyword in f"{row['report_name']} {row['module_name']}".casefold()]
+
+        time_range = self.report_time_filter.currentData() or "all"
+        if time_range != "all":
+            today = datetime.now().date()
+            if time_range == "today":
+                start_date = today
+            elif time_range == "7d":
+                start_date = today - timedelta(days=6)
+            elif time_range == "30d":
+                start_date = today - timedelta(days=29)
+            else:
+                start_date = today.replace(day=1)
+
+            def in_selected_range(row):
+                value = str(row.get("started_at") or "").strip()
+                if not value:
+                    return False
+                try:
+                    started_date = datetime.fromisoformat(value.replace("Z", "+00:00")).date()
+                except ValueError:
+                    return False
+                return start_date <= started_date <= today
+
+            rows = [row for row in rows if in_selected_range(row)]
+
+        self._report_filtered_rows = rows
+        self._report_page = 0
+        self._render_report_rows()
+
+    def _change_report_page(self, offset: int):
+        size = int(self.report_page_size.currentText().split()[0])
+        count = max(1, (len(self._report_filtered_rows) + size - 1) // size)
+        self._report_page = max(0, min(count - 1, self._report_page + offset))
+        self._render_report_rows()
+
+    def _render_report_rows(self):
+        rows = getattr(self, "_report_filtered_rows", [])
+        size = int(self.report_page_size.currentText().split()[0])
+        pages = max(1, (len(rows) + size - 1) // size)
+        self._report_page = min(getattr(self, "_report_page", 0), pages - 1)
+        visible = rows[self._report_page * size:(self._report_page + 1) * size]
+        self._report_rows = visible
         table = self.report_table
-        table.setUpdatesEnabled(False)
         table.blockSignals(True)
+        table.setUpdatesEnabled(False)
         try:
-            self._report_rows = rows
-            table.setRowCount(len(rows))
-            for index, row in enumerate(rows):
+            table.clearSelection()
+            table.clearContents()
+            table.setRowCount(len(visible))
+            for index, row in enumerate(visible):
+                started = row["started_at"].replace("T", " ")[:19] or "—"
+                report_text = row["report_name"]
                 values = (
-                    row.get("report_type", ""),
-                    row.get("report_name", ""),
-                    row.get("run_id", row.get("workflow_run_id", "")),
-                    row.get("status", "completed"),
-                    row.get("started_at", row.get("created_at", "")),
-                    row.get("finished_at") or "",
-                    row.get("html_path", ""),
-                    row.get("json_path", ""),
+                    "", report_text, row["project_name"], row["test_type"],
+                    row["display_status"], started, row["duration"], "",
                 )
                 for column, value in enumerate(values):
-                    table.setItem(index, column, QTableWidgetItem(str(value)))
+                    item = QTableWidgetItem(value)
+                    if column == 0 and row["source_kind"] in {"api", "workflow", "evidence"}:
+                        item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+                        item.setCheckState(Qt.Unchecked)
+                        item.setTextAlignment(Qt.AlignCenter)
+                    if column == 4:
+                        item.setForeground(QColor({
+                            "通过": "#159668", "失败": "#e14b50",
+                            "运行中": "#e88a13", "已停止": "#64748b",
+                        }.get(value, "#52677c")))
+                        item.setTextAlignment(Qt.AlignCenter)
+                    if column in {5, 6}:
+                        item.setTextAlignment(Qt.AlignCenter)
+                    if column == 1:
+                        item.setToolTip(
+                            "报告：" + row["report_name"] + chr(10)
+                            + "类型：" + row["report_type"] + chr(10)
+                            + "Runner：" + row["runner_name"]
+                        )
+                    elif column in {2, 3}:
+                        item.setToolTip("项目：" + row["project_name"] + chr(10)
+                                        + "模块：" + row["module_name"])
+                    table.setItem(index, column, item)
+
+                actions = QWidget()
+                actions.setObjectName("ReportRowActions")
+                action_layout = QHBoxLayout(actions)
+                action_layout.setContentsMargins(2, 0, 2, 0)
+                action_layout.setSpacing(4)
+                view = QPushButton("查看")
+                view.setObjectName("ReportRowAction")
+                view.setFixedHeight(28)
+                view.clicked.connect(lambda checked=False, i=index: self._select_report_row(i))
+                action_layout.addWidget(view)
+                if row.get("html_path") and Path(row["html_path"]).is_file():
+                    download = QPushButton("下载")
+                    download.setObjectName("ReportRowAction")
+                    download.setFixedHeight(28)
+                    download.clicked.connect(lambda checked=False, i=index: self._download_report_row(i))
+                    action_layout.addWidget(download)
+                else:
+                    action_layout.addStretch()
+                table.setCellWidget(index, 7, actions)
+                table.setRowHeight(index, 46)
         finally:
             table.blockSignals(False)
             table.setUpdatesEnabled(True)
+        self.report_total_label.setText(f"共 {len(rows)} 条")
+        self.report_page_info.setText(f"第 {self._report_page + 1} / {pages} 页")
+        self.report_empty_detail.show()
+        self.report_detail.hide()
+        self.report_detail_card.hide()
+
+    def _select_report_row(self, index: int):
+        self.report_table.selectRow(index)
+        self.show_report()
+
+    def _close_report_detail(self):
+        self.report_detail_card.hide()
+        self.report_table.clearSelection()
+
+    def _open_report_row(self, index: int, kind: str):
+        self._select_report_row(index)
+        self.open_selected_report(kind)
+
+    def _download_checked_reports(self):
+        selected = [
+            self._report_rows[index]
+            for index in range(self.report_table.rowCount())
+            if self.report_table.item(index, 0).checkState() == Qt.Checked
+        ]
+        if not selected:
+            QMessageBox.information(self, "批量下载", "请先勾选要下载的报告。")
+            return
+        files = [
+            (index, kind, Path(row.get(f"{kind}_path") or ""))
+            for index, row in enumerate(selected, 1)
+            for kind in ("html", "json")
+        ]
+        files = [(index, kind, source) for index, kind, source in files if source.is_file()]
+        if not files:
+            QMessageBox.warning(self, "报告不存在", "所选报告没有可下载的文件。")
+            return
+        target, _ = QFileDialog.getSaveFileName(self, "批量下载报告", "测试报告.zip", "ZIP 压缩包 (*.zip)")
+        if not target:
+            return
+        with zipfile.ZipFile(target, "w", zipfile.ZIP_DEFLATED) as archive:
+            for index, kind, source in files:
+                archive.write(source, f"报告-{index}/{kind}-{source.name}")
+        self.statusBar().showMessage(f"已打包 {len(files)} 个报告文件：{target}", 5000)
+
+    def _delete_checked_reports(self):
+        selected = [self._report_rows[index] for index in range(self.report_table.rowCount())
+                    if self.report_table.item(index, 0).checkState() == Qt.Checked]
+        if not selected:
+            QMessageBox.information(self, "批量删除报告", "请先勾选报告。")
+            return
+        if not self._confirm_action("批量删除报告", f"确定删除选中的 {len(selected)} 条报告索引？\n原始报告文件不会删除。"):
+            return
+        by_project = {}
+        for row in selected:
+            by_project.setdefault(int(row["project_id"]), []).append((row["source_kind"], int(row["id"])))
+        for project_id, records in by_project.items():
+            self.db.delete_report_records(project_id, records)
+        self.refresh_reports()
+
+    def _download_report_row(self, index: int):
+        if index < 0 or index >= len(self._report_rows):
+            return
+        source = Path(self._report_rows[index].get("html_path") or "")
+        if not source.is_file():
+            QMessageBox.warning(self, "报告不存在", f"报告文件不存在：{source}")
+            return
+        target, _ = QFileDialog.getSaveFileName(self, "下载报告", source.name, "HTML 报告 (*.html)")
+        if target:
+            shutil.copy2(source, target)
+            self.statusBar().showMessage(f"报告已保存：{target}", 5000)
+
+    def _first_history_failure(self, row: dict) -> dict:
+        kind = row["source_kind"]
+        if kind == "ui":
+            results = row["result"].get("cases") or []
+        elif kind in {"api", "api_run", "workflow", "workflow_run"}:
+            records = (
+                self.db.get_run_results(row["run_id"]) if kind in {"api", "api_run"}
+                else self.db.list_workflow_step_results(row["workflow_run_id"])
+            )
+            results = [
+                json.loads(record["result_json"]) for record in records
+                if record["status"] in {"failed", "error", "blocked"}
+            ]
+        else:
+            return {}
+        for result in results:
+            if result.get("status") in {"failed", "error", "blocked"}:
+                return {key: result[key] for key in (
+                    "name", "case_id", "step_order", "data_id", "data_row",
+                    "error", "assertions", "request", "response_body", "artifacts",
+                ) if key in result}
+        return {}
 
     def show_report(self):
-        row = self.report_table.currentRow()
-        if row < 0:
+        index = self.report_table.currentRow()
+        if index < 0 or index >= len(getattr(self, "_report_rows", [])):
+            self.report_empty_detail.show()
+            self.report_detail.hide()
             return
-        stored = self._report_rows[row]
-        summary = stored.get("summary_json") or "{}"
-        detail = (
-            f"类型：{stored.get('report_type', '')}\n名称：{stored.get('report_name', '')}\n"
-            f"开始：{stored.get('started_at', '')}\n结束：{stored.get('finished_at', '')}\n\n"
-            + json.dumps(json.loads(summary), ensure_ascii=False, indent=2)
-            + f"\n\nHTML：{stored['html_path']}\nJSON：{stored['json_path']}"
-        )
-        json_path = Path(stored.get("json_path") or "")
-        if json_path.is_file():
-            try:
-                payload = json.loads(json_path.read_text(encoding="utf-8"))
-                detail += "\n\n完整执行明细：\n" + json.dumps(payload.get("results", payload), ensure_ascii=False, indent=2)
-            except (OSError, ValueError) as exc:
-                detail += f"\n\n读取 JSON 明细失败：{exc}"
-        self.report_detail.setPlainText(detail)
+        stored = self._report_rows[index]
+        try:
+            summary = json.loads(stored.get("summary_json") or "{}")
+        except (TypeError, ValueError):
+            summary = {}
+        escape = lambda value: html.escape(str(value or "—"))
+        status_color = {
+            "通过": "#159668", "失败": "#e14b50",
+            "运行中": "#e88a13", "已停止": "#64748b",
+        }.get(stored["display_status"], "#52677c")
+        summary_text = html.escape(json.dumps(summary, ensure_ascii=False, indent=2))
+        failure = self._first_history_failure(stored)
+        failure_text = html.escape(json.dumps(redact(failure), ensure_ascii=False, indent=2))
+        failure_detail = f"<h4>首个失败结果</h4><pre>{failure_text}</pre>" if failure else ""
+        detail = f"""
+        <style>
+          body {{ color:#40566d; font-family:'Microsoft YaHei UI'; font-size:12px; }}
+          h3 {{ color:#213951; font-size:15px; margin:2px 0 12px 0; }}
+          h4 {{ color:#536b84; font-size:12px; margin:16px 0 6px 0; }}
+          table {{ width:100%; border-collapse:collapse; }}
+          td {{ padding:4px 0; vertical-align:top; }}
+          td:first-child {{ color:#7a8da1; width:64px; }}
+          pre {{ color:#51677d; background:#f5f8fc; border:1px solid #e4ebf3;
+                 padding:9px; white-space:pre-wrap; }}
+          .status {{ color:{status_color}; font-weight:700; }}
+          .path {{ color:#718399; word-wrap:break-word; }}
+        </style>
+        <h3>{escape(stored["report_name"])}</h3>
+        <table>
+          <tr><td>状态</td><td class="status">{escape(stored["display_status"])}</td></tr>
+          <tr><td>类型</td><td>{escape(stored["report_type"])}</td></tr>
+          <tr><td>项目</td><td>{escape(stored["project_name"])}</td></tr>
+          <tr><td>环境</td><td>{escape(stored.get("environment"))}</td></tr>
+          <tr><td>模块</td><td>{escape(stored["module_name"])}</td></tr>
+          <tr><td>开始</td><td>{escape(stored["started_at"]).replace("T", " ")}</td></tr>
+          <tr><td>结束</td><td>{escape(stored["finished_at"]).replace("T", " ")}</td></tr>
+          <tr><td>耗时</td><td>{escape(stored["duration"])}</td></tr>
+          <tr><td>Runner</td><td>{escape(stored["runner_name"])}</td></tr>
+        </table>
+        {failure_detail}
+        <h4>执行摘要</h4>
+        <pre>{summary_text}</pre>
+        <h4>报告文件</h4>
+        <div class="path">HTML：{escape(stored.get("html_path"))}</div>
+        <div class="path">JSON：{escape(stored.get("json_path"))}</div>
+        """
+        self.report_detail.setHtml(detail)
+        self.report_empty_detail.hide()
+        self.report_detail.show()
+        self.report_detail_card.show()
 
     def open_selected_report(self, kind: str = "html"):
         row = self.report_table.currentRow()
@@ -6386,7 +8378,7 @@ class MainWindow(QMainWindow):
         except (TypeError, ValueError):
             root = ""
         path = Path(str(root or ""))
-        if not path.is_dir():
+        if not root or not path.is_dir():
             QMessageBox.information(self, "没有 Runner 产物", "所选报告没有可打开的 Runner 产物目录。")
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path.resolve())))

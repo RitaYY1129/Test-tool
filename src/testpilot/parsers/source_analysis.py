@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import re
 from pathlib import Path
+from testpilot.parsers.source_call_graph import source_call_graph
 
 
 _SKIP_DIRS = {".git", ".venv", "bin", "obj", "target", "node_modules", "dist", "build"}
@@ -62,8 +63,7 @@ def analyze_source_tree(root: str | Path, document, framework: str) -> dict:
     revision_hash = hashlib.sha256(
         "\n".join(f"{item['path']}:{item['content_hash']}" for item in files).encode()
     ).hexdigest()
-    symbols: list[dict] = []
-    edges: list[dict] = []
+    ast_files, symbols, edges = source_call_graph(file_text)
     evidence: list[dict] = []
     symbol_names: set[str] = set()
     for relative, text in file_text.items():
@@ -101,16 +101,17 @@ def analyze_source_tree(root: str | Path, document, framework: str) -> dict:
             line = text.count("\n", 0, match.start()) + 1
             methods.append((method_name, line))
             qualified = f"{owner}.{method_name}"
-            symbols.append({
-                "symbol_type": "method", "qualified_name": qualified,
-                "file_path": relative, "line_start": line, "line_end": line,
-                "metadata": {"parameter_text": match.group(2), "confidence": "static"},
-            })
+            if relative not in ast_files:
+                symbols.append({
+                    "symbol_type": "method", "qualified_name": qualified,
+                    "file_path": relative, "line_start": line, "line_end": line,
+                    "metadata": {"parameter_text": match.group(2), "confidence": "static"},
+                })
             symbol_names.add(method_name)
             body_start = match.end()
             body_end = text.find("}", body_start)
             body = text[body_start:body_end if body_end >= 0 else len(text)]
-            for call in _CALL.finditer(body):
+            for call in _CALL.finditer(body) if relative not in ast_files else ():
                 target = call.group(1)
                 if target in {method_name, "if", "for", "while", "return", "new", "catch"}:
                     continue
@@ -173,7 +174,7 @@ def analyze_source_tree(root: str | Path, document, framework: str) -> dict:
         "root_path": str(root),
         "name": root.name,
         "framework": framework,
-        "analyzer": "builtin-source-inventory-v1",
+        "analyzer": "source-inventory-with-ast-v2" if ast_files else "builtin-source-inventory-v1",
         "files": files,
         "revision": {
             "revision_key": revision_hash,
@@ -185,6 +186,7 @@ def analyze_source_tree(root: str | Path, document, framework: str) -> dict:
         "evidence": evidence,
         "summary": {
             "file_count": len(files),
+            "ast_file_count": len(ast_files),
             "symbol_count": len(symbols),
             "edge_count": len(edges),
             "evidence_count": len(evidence),
