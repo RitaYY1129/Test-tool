@@ -1,8 +1,11 @@
 .venv/
+.venv-1/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .pytest-tmp/
+.pytest-*/
+.playwright-mcp/
 dist/
 build/
 *.db
@@ -13,6 +16,13 @@ config/master.key
 build-windows/
 build-pyinstaller/
 release/
+release-ui-import/
 *.spec
 src/testpilot/deployment/
 src/testpilot/*.dist/
+.ui-artifacts/
+.playwright-browsers/
+/.local-tools/
+node_modules/
+/release-react/
+/.testpilot-dev/
