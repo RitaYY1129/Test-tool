@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { api, errorMessage, type Environment } from './api'
-import { Empty, Notice } from './components'
+import { Empty, MoreItem, MoreMenu, Notice } from './components'
 import { Modal } from './Modal'
 import { host } from './host'
 import { useUnsavedChanges } from './unsaved'
@@ -84,19 +84,14 @@ export function Releases({ projectId, environments }: { projectId: number; envir
         <td><span className={'badge ' + (item.status === 'published' ? 'green' : 'slate')}>{labels[item.status]}</span></td>
         <td className="release-actions-cell"><div className="actions release-row-actions">
           {nextLabel[item.status] && <button className="button secondary" disabled={working || !!draft} onClick={() => void advance(item)}>{nextLabel[item.status]}</button>}
-          <select aria-label={'更多操作 · ' + item.version} value="" disabled={working} onChange={event => {
-            switch (event.currentTarget.value) {
-              case 'matrix': location.hash = '#requirements?project=' + projectId + '&view=matrix&release=' + encodeURIComponent(item.version); break
-              case 'report': location.hash = '#runs?project=' + projectId + '&run=' + item.run_id; break
-              case 'edit': setError(''); setDraft({ ...item, editing: true }); break
-              case 'delete': setError(''); setDeleting(item); break
-            }
-          }}>
-            <option value="" disabled>更多操作</option>
-            <option value="matrix">查看追溯矩阵</option>
-            {item.run_id && <option value="report">查看发布依据</option>}
-            {item.status === 'draft' && <><option value="edit">编辑版本</option><option value="delete">删除版本</option></>}
-          </select>
+          <MoreMenu disabled={working}>
+            <MoreItem onSelect={() => { location.hash = '#requirements?project=' + projectId + '&view=matrix&release=' + encodeURIComponent(item.version) }}>查看追溯矩阵</MoreItem>
+            {item.run_id && <MoreItem onSelect={() => { location.hash = '#runs?project=' + projectId + '&run=' + item.run_id }}>查看发布依据</MoreItem>}
+            {item.status === 'draft' && <>
+              <MoreItem onSelect={() => { setError(''); setDraft({ ...item, editing: true }) }}>编辑版本</MoreItem>
+              <MoreItem danger onSelect={() => { setError(''); setDeleting(item) }}>删除版本</MoreItem>
+            </>}
+          </MoreMenu>
         </div></td>
       </tr>)}</tbody>
     </table></div> : <Empty title={releases ? '暂无符合条件的版本' : error ? '无法读取发布版本' : '正在加载版本…'} />}

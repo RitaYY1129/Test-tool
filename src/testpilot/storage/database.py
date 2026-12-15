@@ -113,6 +113,8 @@ class Database:
                     project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
                     name TEXT NOT NULL,
                     steps_json TEXT NOT NULL,
+                    api_base_url TEXT NOT NULL DEFAULT '',
+                    ui_base_url TEXT NOT NULL DEFAULT '',
                     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
                 );
                 CREATE TABLE IF NOT EXISTS coverage_catalogs (
@@ -184,6 +186,8 @@ class Database:
             self._ensure_column(db, "test_runs", "environment", "TEXT NOT NULL DEFAULT ''")
             self._ensure_column(db, "test_runs", "workers", "INTEGER NOT NULL DEFAULT 1")
             self._ensure_column(db, "test_runs", "planned_total", "INTEGER NOT NULL DEFAULT 0")
+            self._ensure_column(db, "scenario_cases", "api_base_url", "TEXT NOT NULL DEFAULT ''")
+            self._ensure_column(db, "scenario_cases", "ui_base_url", "TEXT NOT NULL DEFAULT ''")
             self._apply_migrations(db)
 
     @staticmethod
@@ -1332,6 +1336,11 @@ class Database:
                               ON CONFLICT(key) DO UPDATE SET value=excluded.value""",
                            (f"environment_authorized:{project_id}:{name.strip()}", "1" if authorized else "0"))
 
+    def delete_environment(self, project_id: int, name: str) -> None:
+        with self.connect() as db:
+            db.execute("DELETE FROM environments WHERE project_id=? AND name=?", (project_id, name.strip()))
+            db.execute("DELETE FROM app_settings WHERE key=?", (f"environment_authorized:{project_id}:{name.strip()}",))
+
     def save_project_adapter(self, project_id: int, project_key: str, definition: dict,
                              adapter_kind: str = "external", schema_version: str = "1.0") -> int:
         if not project_key.strip():
@@ -1751,8 +1760,9 @@ class Database:
             row = db.execute("SELECT * FROM scenario_cases WHERE project_id=? AND id=?", (project_id, case_id)).fetchone()
             return dict(row) if row else None
 
-    def save_scenario_case(self, project_id: int, name: str, steps: list[dict], case_id: int | None = None) -> int:
-        values = (name, json.dumps(steps, ensure_ascii=False))
+    def save_scenario_case(self, project_id: int, name: str, steps: list[dict], case_id: int | None = None,
+                           api_base_url: str = '', ui_base_url: str = '') -> int:
+        values = (name, json.dumps(steps, ensure_ascii=False), api_base_url, ui_base_url)
         elements = {step["element_id"] for step in steps if "element_id" in step}
         with self.connect() as db:
             if elements:
@@ -1762,10 +1772,12 @@ class Database:
                     raise ValueError("用例引用了当前项目中不存在的页面元素。")
             if case_id is None:
                 return int(db.execute(
-                    "INSERT INTO scenario_cases(project_id,name,steps_json) VALUES (?,?,?)", (project_id, *values)
+                    "INSERT INTO scenario_cases(project_id,name,steps_json,api_base_url,ui_base_url) VALUES (?,?,?,?,?)",
+                    (project_id, *values)
                 ).lastrowid)
             updated = db.execute(
-                "UPDATE scenario_cases SET name=?, steps_json=?, updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?",
+                "UPDATE scenario_cases SET name=?, steps_json=?, api_base_url=?, ui_base_url=?, "
+                "updated_at=CURRENT_TIMESTAMP WHERE project_id=? AND id=?",
                 (*values, project_id, case_id),
             )
             if not updated.rowcount:

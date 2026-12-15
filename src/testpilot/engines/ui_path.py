@@ -1,3 +1,4 @@
+import re
 from urllib.parse import urlsplit, urlunsplit
 
 from testpilot.engines.authentication import relative_path
@@ -47,8 +48,12 @@ def build_ui_path(start: str, instructions: str, base_url: str) -> list[dict]:
                     if not separator:
                         raise ValueError("目标与输入值之间请使用「 | 」。")
                     step["value"] = value
-                method, separator, locator = target.partition("=")
-                if not separator or method not in {"testid", "label", "css"}:
+                specified = re.fullmatch(r"([a-z][a-z0-9_-]*)=(.+)", target, re.I)
+                if specified:
+                    method, locator = specified.group(1).lower(), specified.group(2)
+                    if method not in {"testid", "label", "css"}:
+                        raise ValueError("UI 定位方式须为 testid、label 或 CSS；元素角色请在生成后的步骤编辑器中设置。")
+                else:
                     method, locator = "css", target
                 step["locator"] = validate_locator({"by": method, "value": locator.strip()})
             steps.append(step)

@@ -1,19 +1,16 @@
 import { useEffect, useState } from 'react'
 import { api, errorMessage, writesData, type Case, type Endpoint, type Environment, type Json, type Run, type StepResult } from './api'
-import { Checks, Empty, Icon, JsonView, Method, Notice, ViewTabs } from './components'
+import { Checks, Empty, Icon, JsonView, Method, MoreItem, MoreMenu, Notice, Pager, ViewTabs } from './components'
 import { host } from './host'
 import { Modal } from './Modal'
 import { cancelTask, listTasks, readTask, submitTask, type TaskDetail } from './tasks'
 import { QualityGate } from './QualityGate'
 import { PerformanceComparison } from './PerformanceComparison'
 import { uiActions } from './uiActions'
-import { formatReportTime, reportTimestamp } from './reportTime'
+import { formatReportTime, formatRunDuration, reportTimestamp } from './reportTime'
+import { resultBadge, resultStatus, runStatus, statusLabels, statusTones } from './status'
 
-const stateLabels: Record<string, string> = {
-  draft: '待审核', confirmed: '已确认', archived: '已归档',
-  passed: '通过', failed: '失败', skipped: '跳过', error: '出错', running: '运行中', completed: '已完成',
-  stopped: '已完成', cancelled: '已完成', canceled: '已完成',
-}
+const reviewLabels: Record<string, string> = { draft: '待审核', confirmed: '已确认', archived: '已归档' }
 const caseScenarios = [
   { id: 'positive', label: '正向', description: '正常请求、合法枚举' },
   { id: 'negative', label: '负向', description: '必填缺失、类型或格式错误' },
@@ -31,18 +28,23 @@ type AdditionalReport = { id: number; source: 'workflow' | 'evidence' | 'runner'
   environment: string; status: string; created_at?: string; downloadable: boolean }
 
 function reportKind(run: Run) {
-  return run.summary.report_kind ?? (run.summary.compatibility ? 'compatibility' :
-    run.summary.domain ?? (run.summary.task_kind === 'scenario' ? 'mixed' : 'api'))
+  if (run.summary.task_kind === 'scenario') {
+    // 视觉/无障碍等专项报告保留自己的类型；其余按用例步骤类型归类，
+    // 纯 UI 用例归 UI 报告，只有多类型步骤（domain=mixed）才算全链路混编。
+    if (run.summary.report_kind && !['mixed', 'compatibility'].includes(run.summary.report_kind)) return run.summary.report_kind
+    if (run.summary.compatibility) return 'compatibility'
+    return run.summary.domain && run.summary.domain !== 'api' ? run.summary.domain : 'mixed'
+  }
+  return run.summary.report_kind ?? (run.summary.compatibility ? 'compatibility' : run.summary.domain ?? 'api')
 }
 
-function runLabel(run: Run) {
-  if (run.summary.stop_reason === 'timed_out') return '已超时'
-  if (run.summary.stopped || run.summary.stop_reason === 'cancelled') return '已完成'
-  if (run.status === 'completed' && (run.summary.failed || run.summary.error)) return run.summary.passed ? '部分失败' : '未通过'
-  return stateLabels[run.status] ?? run.status
+export function rateTone({ passed, executed }: { passed: number; executed: number }) {
+  if (!executed) return 'rate-muted'
+  if (!passed) return 'rate-bad'
+  return passed === executed ? 'rate-good' : 'rate-mid'
 }
 
-const reportSections: Record<string, string> = { api: 'api-reports', web: 'ui-workbench', performance: 'perf-reports', compatibility: 'compat-runs' }
+const reportSections: Record<string, string> = { api: 'api-reports', web: 'ui-workbench', performance: 'perf-reports', compatibility: 'compat-runs', mixed: 'scenario-reports' }
 
 function reportTotals(runs: Run[]) {
   const totals = { passed: 0, failed: 0, skipped: 0 }
@@ -215,30 +217,30 @@ export function CaseLibrary({ projectId, endpoints, environment, openRun, caseId
   }
 
   return <section className="panel case-library">
-    <div className="panel-heading case-library-heading"><div><h3>接口用例</h3><span className="subtle">{visible.length} 条用例</span></div>
-      <div className="actions case-library-create">
-        <button type="button" className="button primary" disabled={busy || !endpoints.length} onClick={() => {
-          setGenerationError(''); setGeneration({ module: '', scenarios: caseScenarios.map(scenario => scenario.id), limit: '' })
-        }}><Icon name="plus" size={16} />批量生成用例</button>
-        <a className="button secondary" href={'#api-case-edit?project=' + projectId}>手动新建</a>
+    <div className="panel-heading case-library-heading"><div><h3>用例列表</h3><span className="subtle">{visible.length} 条用例</span></div>
+      <div className="heading-filters">
+        <label className="search"><Icon name="search" size={16} /><input aria-label="搜索用例" placeholder="搜索用例名称或接口路径" value={search} onChange={event => { setSearch(event.target.value); resetSelection() }} /></label>
+        <select aria-label="审核状态" value={filter} onChange={event => { setFilter(event.target.value); resetSelection() }}>
+          <option value="">全部状态</option><option value="draft">待审核</option><option value="confirmed">已确认</option><option value="archived">已归档</option>
+        </select>
       </div>
-    </div>
-    <div className="list-filters case-library-controls">
-      <label className="search"><Icon name="search" size={16} /><input aria-label="搜索用例" placeholder="搜索用例名称或接口路径" value={search} onChange={event => { setSearch(event.target.value); resetSelection() }} /></label>
-      <select aria-label="审核状态" value={filter} onChange={event => { setFilter(event.target.value); resetSelection() }}>
-        <option value="">全部状态</option><option value="draft">待审核</option><option value="confirmed">已确认</option><option value="archived">已归档</option>
-      </select>
       <div className="actions case-library-actions">
-        <button className="button secondary" disabled={busy || !filteredDrafts.length} onClick={() => {
-          setConfirmError(''); setConfirmScope(selectedDrafts.length ? 'selected' : 'filtered')
-        }}>批量确认</button>
-        <button className="button secondary" disabled={busy || !cases.length} onClick={() => {
-          setDeleteError('')
-          if (chosen.length) setDeleting('checked')
-          else if ((keyword || filter) && visible.length) setDeleting('filtered')
-          else setDeleting('')
-        }}>批量删除</button>
         <label className="task-timeout">超时（秒）<input type="number" min={1} max={86400} value={timeout} onChange={event => setTimeoutSeconds(event.target.value)} /></label>
+        <MoreMenu disabled={busy}>
+          <MoreItem disabled={!endpoints.length} onSelect={() => {
+            setGenerationError(''); setGeneration({ module: '', scenarios: caseScenarios.map(scenario => scenario.id), limit: '' })
+          }}>批量生成用例</MoreItem>
+          <MoreItem disabled={!filteredDrafts.length} onSelect={() => {
+            setConfirmError(''); setConfirmScope(selectedDrafts.length ? 'selected' : 'filtered')
+          }}>批量确认</MoreItem>
+          <MoreItem danger disabled={!cases.length} onSelect={() => {
+            setDeleteError('')
+            if (chosen.length) setDeleting('checked')
+            else if ((keyword || filter) && visible.length) setDeleting('filtered')
+            else setDeleting('')
+          }}>批量删除</MoreItem>
+        </MoreMenu>
+        <a className="button secondary" href={'#api-case-edit?project=' + projectId}>手动新建</a>
         <button className="button primary" disabled={busy || !environment?.authorized || !chosen.length || chosen.some(item => item.review_status !== 'confirmed')} onClick={() => void runChosen()}><Icon name="play" size={16} />运行本页勾选{chosen.length ? ' (' + chosen.length + ')' : ''}</button>
       </div>
     </div>
@@ -262,16 +264,14 @@ export function CaseLibrary({ projectId, endpoints, environment, openRun, caseId
             setSelected(next)
           }} /></td>
           <td><button className="button quiet" onClick={() => void view(item)}>{item.name}</button><div className="case-path"><Method value={item.method} /><span className="mono">{item.path}</span></div></td>
-          <td>{item.priority}</td><td><span className={'badge ' + (item.review_status === 'confirmed' ? 'green' : 'slate')}>{stateLabels[item.review_status] ?? item.review_status}</span></td>
+          <td>{item.priority}</td><td><span className={'badge ' + (item.review_status === 'confirmed' ? 'green' : 'slate')}>{reviewLabels[item.review_status] ?? item.review_status}</span></td>
           <td>{item.risk === 'high' ? '高' : '低'}</td>
           <td><a className="button quiet" href={'#api-case-edit?project=' + projectId + '&case=' + item.id}>编辑</a></td>
         </tr>)}</tbody>
       </table></div>}
-    <div className="pagination"><span className="subtle">本页已选 {chosen.length} 条{selected.size !== chosen.length && ` · 跨页共选 ${selected.size} 条`}</span><div className="actions">
-      <button className="button secondary" disabled={page === 0} onClick={() => setPage(page - 1)}>上一页</button>
-      <span>{page + 1} / {Math.max(1, Math.ceil(visible.length / pageSize))}</span>
-      <button className="button secondary" disabled={(page + 1) * pageSize >= visible.length} onClick={() => setPage(page + 1)}>下一页</button>
-    </div></div>
+    <Pager page={page} pageSize={pageSize} total={visible.length} onChange={setPage}>
+      <span className="subtle">本页已选 {chosen.length} 条{selected.size !== chosen.length && ` · 跨页共选 ${selected.size} 条`}</span>
+    </Pager>
     {confirmScope && <Modal title="批量确认接口用例" busy={busy} close={() => setConfirmScope(undefined)}>
       <form className="environment-form" onSubmit={event => { event.preventDefault(); void confirmCases() }}>
         <label className="field">确认范围<select value={confirmScope} disabled={busy} onChange={event => setConfirmScope(event.target.value === 'selected' ? 'selected' : 'filtered')}>
@@ -354,7 +354,7 @@ export function RunHistory({ projectId, runId, selectRun, view, initialModule = 
   const [gateRevision, setGateRevision] = useState(0)
   const active = view === 'active' || (!view && runs.some(run => run.id === runId && run.status === 'running'))
   const archive = path === 'runs' && !active
-  const moduleKind = path === 'ui-workbench' ? 'web' : path === 'api-reports' ? 'api' : ''
+  const moduleKind = path === 'ui-workbench' ? 'web' : path === 'api-reports' ? 'api' : path === 'scenario-reports' ? 'mixed' : ''
   const showOverview = archive || (moduleKind === 'web' && !active)
   const scopedRuns = runs.filter(run => (run.status === 'running') === active && (path !== 'compat-runs' || run.summary.compatibility)
     && (path !== 'perf-reports' || run.summary.domain === 'performance') && (!moduleKind || reportKind(run) === moduleKind))
@@ -368,17 +368,24 @@ export function RunHistory({ projectId, runId, selectRun, view, initialModule = 
   })
   const shownId = runId
   const running = runs.some(run => run.status === 'running')
-  const rows = [...periodRuns.map(run => ({
-    id: run.id, key: 'task-' + run.id, title: run.label || '接口回归测试', environment: run.environment,
-    createdAt: run.started_at, status: runLabel(run), type: reportTypes[reportKind(run)] ?? '执行报告',
-    filter: reportKind(run), reportId: run.report_id, names: run.case_names ?? [], source: undefined, totals: reportTotals([run]),
-  })), ...(!active && (archive || moduleKind) ? additionalReports.filter(report =>
-    (archive || report.type === reportTypes[moduleKind]) && (!showOverview || inPeriod(report.created_at))).map(report => ({
-    id: report.id, key: report.source + '-' + report.id, title: report.title, environment: report.environment,
-    createdAt: report.created_at, status: stateLabels[report.status] ?? report.status, type: report.type,
-    filter: Object.keys(reportTypes).find(key => reportTypes[key] === report.type) ?? report.type,
-    reportId: report.downloadable ? report.id : null, names: [], source: report.source, totals: undefined,
-  })) : [])].sort((left, right) => (right.createdAt ?? '').localeCompare(left.createdAt ?? ''))
+  const rows = [...scopedRuns.map(run => {
+    const totals = reportTotals([run])
+    const key = runStatus(run)
+    return {
+      id: run.id, key: 'task-' + run.id, title: run.label || '接口回归测试', environment: run.environment,
+      createdAt: run.started_at, status: statusLabels[key], tone: statusTones[key], type: reportTypes[reportKind(run)] ?? '执行报告',
+      filter: reportKind(run), reportId: run.report_id, names: run.case_names ?? [], source: undefined, totals,
+    }
+  }), ...(!active && (archive || moduleKind) ? additionalReports.filter(report =>
+    (archive || report.type === reportTypes[moduleKind])).map(report => {
+    const key = resultStatus(report.status)
+    return {
+      id: report.id, key: report.source + '-' + report.id, title: report.title, environment: report.environment,
+      createdAt: report.created_at, status: statusLabels[key], tone: statusTones[key], type: report.type,
+      filter: Object.keys(reportTypes).find(key => reportTypes[key] === report.type) ?? report.type,
+      reportId: report.downloadable ? report.id : null, names: [], source: report.source, totals: undefined,
+    }
+  }) : [])].sort((left, right) => (right.createdAt ?? '').localeCompare(left.createdAt ?? ''))
   const types = Array.from(new Map(rows.map(row => [row.filter, row.type])))
   const matches = rows.filter(row => (!archive || !moduleFilter || row.filter === moduleFilter)
     && [row.title, row.type, row.environment, row.id, ...row.names].join(' ').toLowerCase().includes(query.trim().toLowerCase()))
@@ -457,8 +464,8 @@ export function RunHistory({ projectId, runId, selectRun, view, initialModule = 
       <dl className="report-totals">
         <div><dt>执行批次</dt><dd>{periodRuns.filter(run => !moduleFilter || reportKind(run) === moduleFilter).length}</dd></div>
         <div><dt>已执行用例</dt><dd>{total.executed}</dd></div>
-        <div><dt>失败 / 跳过</dt><dd>{total.failed} / {total.skipped}</dd></div>
-        <div><dt>通过率</dt><dd>{passRate(total)}</dd></div>
+        <div><dt>失败 / 跳过</dt><dd className={total.failed ? 'rate-bad' : undefined}>{total.failed} / {total.skipped}</dd></div>
+        <div><dt>通过率</dt><dd className={rateTone(total)}>{passRate(total)}</dd></div>
       </dl>
       <p className="subtle report-rate-note">通过率按已记录的通过、失败和出错结果计算，跳过单列。</p>
       {archive && <div className="report-type-list" aria-label="查看报告分类明细">{groups.map(group => <button key={group.kind} type="button"
@@ -494,17 +501,20 @@ export function RunHistory({ projectId, runId, selectRun, view, initialModule = 
         }}>{row.title}</button>} <span className="subtle">#{row.id}</span>
           {archive && !!row.names.length && <details className="report-case-names"><summary>执行内容（{row.names.length} 项）</summary><ul>{row.names.map(name => <li key={name}>{name}</li>)}</ul></details>}
           </td>
-          <td><span className="badge blue">{row.type}</span></td><td>{row.environment || '—'}</td><td><span className="badge slate">{row.status || '—'}</span></td>
-          {!active && <td>{row.totals ? `${row.totals.executed} 条 / ${passRate(row.totals)}` : '—'}</td>}
+          <td><span className="badge blue">{row.type}</span></td><td>{row.environment || '—'}</td>
+          <td><span className={'badge ' + row.tone}>{row.status || '—'}</span></td>
+          {!active && <td>{row.totals ? <>{row.totals.executed} 条 / <strong className={rateTone(row.totals)}>{passRate(row.totals)}</strong></> : '—'}</td>}
           <td>{formatReportTime(row.createdAt)}</td>
           {!active && <td>{row.reportId ? <a className="table-link" href={host.reportUrl(projectId, row.reportId, row.source)} download>下载报告</a> : '—'}</td>}
         </tr>)}</tbody></table></div>
-        : <Empty title={query || moduleFilter ? '暂无匹配的记录' : active ? '当前没有进行中的任务' : '暂无已归档报告'} />}
+        : <Empty title={query || (archive && moduleFilter) ? '暂无匹配的记录' : active ? '当前没有进行中的任务' : '暂无已归档报告'}>
+          {!query && !active && moduleKind === 'mixed' && <a className="table-link" href={'#scenarios?project=' + projectId}>去统一用例库运行混编用例</a>}
+        </Empty>}
     </section>
     {externalDetail && <Modal title={externalDetail.title} close={() => setExternalDetail(undefined)} wide><JsonView value={externalDetail.content} /></Modal>}
   </>
   return <>
-    <div className="workspace-return"><a className="button secondary" href={listUrl}>{active ? '返回任务列表' : '返回报告列表'}</a></div>
+    <nav className="workspace-return"><a href={listUrl}><Icon name="chevron" size={12} />{active ? '返回任务列表' : '返回报告列表'}</a></nav>
     <div className="request-content">
       <Notice text={notice} error />
       {path === 'compat-runs' && current?.run.summary.compatibility && <section className="panel">
@@ -516,23 +526,31 @@ export function RunHistory({ projectId, runId, selectRun, view, initialModule = 
           <tbody>{current.results.map((item, index) => <tr key={index}><td>{item.browser_target?.browser ?? '—'}</td>
             <td>{item.browser_target ? item.browser_target.width + '×' + item.browser_target.height : '—'}</td>
             <td><button type="button" className="button quiet" onClick={() => { setPicked(index); setPickedStep(0) }}>
-              {stateLabels[item.status] ?? item.status}
+              {resultBadge(item.status).label}
             </button></td></tr>)}</tbody>
         </table></div>
       </section>}
       {current ? <section className="panel">
-        <div className="panel-heading"><div><h3>{current.run.label || '接口回归测试'}</h3><span className="subtle">{current.run.environment} · {formatReportTime(current.run.started_at)}（北京时间）{current.task.environment_version && ' · ' + current.task.environment_version}</span></div>
+        <div className="panel-heading">
+          <div><div className="report-title-line"><h3>{current.run.label || '接口回归测试'}</h3>
+            <span className={'badge ' + statusTones[runStatus(current.run)]}>{statusLabels[runStatus(current.run)]}</span></div>
+            <span className="subtle">{current.run.environment || '未指定环境'} · {formatReportTime(current.run.started_at)}（北京时间）
+              {current.run.finished_at && <> · 耗时 {formatRunDuration(current.run.started_at, current.run.finished_at)}</>}
+              {current.task.environment_version && ' · ' + current.task.environment_version}</span>
+          </div>
           <div className="actions">
-            <span className="badge blue">{reportTypes[reportKind(current.run)] ?? '执行报告'}</span>
             {current.task.scenario_id && current.task.domain && ['web', 'erp', 'industrial', 'performance', 'mixed'].includes(current.task.domain) &&
               <a className="button secondary" href={'#' + (current.task.domain === 'mixed' ? 'scenario-edit' : current.task.domain)
                 + '?project=' + projectId + '&case=' + current.task.scenario_id}>返回用例</a>}
             {current.task.suite_id && <a className="button secondary" href={'#suites?project=' + projectId + '&suite=' + current.task.suite_id}>返回套件</a>}
             {path !== 'perf-reports' && current.task.domain === 'performance' && current.run.status === 'completed' &&
               <a className="button secondary" href={'#perf-reports?project=' + projectId + '&run=' + current.run.id + '&view=archive'}>性能基线对比</a>}
-            <span className="badge slate">{runLabel(current.run)}</span>
-            {current.run.status === 'running' ? <button className="button secondary" disabled={!!action || !current.task.can_cancel} onClick={() => void stop()}>{current.task.state === 'finalizing' ? '正在归档…' : action || current.task.state === 'stopping' ? '正在停止…' : '停止任务'}</button>
-              : !archive && current.task.kind === 'api' && <button className="button secondary" disabled={action === 'rerun' || !current.results.some(item => item.case_id !== null)} onClick={() => void rerun()}>在原环境重跑</button>}
+            {current.run.status === 'running'
+              ? <button className="button secondary" disabled={!!action || !current.task.can_cancel} onClick={() => void stop()}>
+                  {current.task.state === 'finalizing' ? '正在归档…' : action || current.task.state === 'stopping' ? '正在停止…' : '停止任务'}</button>
+              : !archive && current.task.kind === 'api'
+                && <button className="button secondary" disabled={action === 'rerun' || !current.results.some(item => item.case_id !== null)}
+                  onClick={() => void rerun()}>在原环境重跑</button>}
             {reportId && <a className="button secondary" href={host.reportUrl(projectId, reportId)} download>下载报告</a>}
             {current.run.status !== 'running' && current.task.domain !== 'reliability' &&
               <a className="button secondary" href={host.junitUrl(projectId, current.task.id)} download>下载 JUnit</a>}
@@ -555,7 +573,8 @@ export function RunHistory({ projectId, runId, selectRun, view, initialModule = 
           {current.task.domain === 'reliability' && <th>采样时间</th>}</tr></thead><tbody>
           {current.results.map((item, index) => <tr key={index} className={picked === index ? 'highlight' : ''}>
             <td><button className="button quiet" onClick={() => { setPicked(index); setPickedStep(0); setTab('assertions') }}>{item.name}</button></td>
-            <td>{stateLabels[item.status] ?? item.status}</td><td>{item.status_code ?? '—'}</td><td>{item.elapsed_ms === undefined ? '—' : item.elapsed_ms + ' ms'}</td>
+            <td><span className={'badge ' + resultBadge(item.status).color}>{resultBadge(item.status).label}</span></td>
+            <td>{item.status_code ?? '—'}</td><td>{item.elapsed_ms === undefined ? '—' : item.elapsed_ms + ' ms'}</td>
             {current.task.domain === 'reliability' && <td>{formatReportTime(item.sampled_at)}</td>}
           </tr>)}
         </tbody></table></div>
@@ -593,7 +612,7 @@ export function RunHistory({ projectId, runId, selectRun, view, initialModule = 
             <td>{step.action ? uiActions[step.action] ?? step.action : step.kind.toUpperCase()}</td>
             {current.task.domain === 'web' && <td className="report-step-input">{step.input_hidden ? <span className="subtle">已隐藏</span>
               : step.input_value === undefined ? '—' : <code>{step.input_value === '' ? '空字符串' : step.input_value}</code>}</td>}
-            <td>{stateLabels[step.status] ?? step.status}</td>
+            <td><span className={'badge ' + resultBadge(step.status).color}>{resultBadge(step.status).label}</span></td>
             <td>{step.elapsed_ms === undefined ? '—' : step.elapsed_ms + ' ms'}</td>
           </tr>)}
         </tbody></table></div>

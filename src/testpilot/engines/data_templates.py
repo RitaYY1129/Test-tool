@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+from datetime import datetime
 from uuid import uuid4
 
 import httpx
@@ -35,6 +36,9 @@ def save_data_templates(db, project_id: int, templates: list[dict]) -> None:
         if not isinstance(name, str) or not name.strip() or name in names:
             raise ValueError("每个数据模板需要有唯一名称。")
         names.add(name)
+        module = template.get("module", "")
+        if not isinstance(module, str) or len(module.strip()) > 40:
+            raise ValueError(f"「{name}」的所属模块须为不超过 40 字的文本。")
         parse_case_data(json.dumps(template.get("rows"), ensure_ascii=False))
         lookups = template.get("lookups", [])
         if not isinstance(lookups, list):
@@ -51,6 +55,38 @@ def save_data_templates(db, project_id: int, templates: list[dict]) -> None:
                 if not isinstance(rules, list) or any(not isinstance(rule, dict) or not rule.get(key) for rule in rules):
                     raise ValueError(f"「{name}」的提取或断言规则格式有误。")
     db.set_setting(_setting(project_id), json.dumps(templates, ensure_ascii=False))
+
+
+def template_summary(template: dict) -> dict:
+    rows = template.get("rows")
+    return {"name": template.get("name", ""), "module": template.get("module", ""),
+            "preset": template.get("preset", ""), "seed": template.get("seed", ""),
+            "rows": len(rows) if isinstance(rows, list) else 0,
+            "lookups": len(template.get("lookups") or []),
+            "updated_at": template.get("updated_at", "")}
+
+
+def save_data_template(db, project_id: int, template: dict, *, create: bool) -> list[dict]:
+    templates = list_data_templates(db, project_id)
+    name = template.get("name")
+    exists = any(item.get("name") == name for item in templates)
+    if create and exists:
+        raise ValueError("当前项目已有同名数据集，请换一个名称。")
+    if not create and not exists:
+        raise LookupError("数据集不存在。")
+    stored = {**template, "updated_at": datetime.now().isoformat(timespec="seconds")}
+    updated = [stored if item.get("name") == name else item for item in templates] if exists else [*templates, stored]
+    save_data_templates(db, project_id, updated)
+    return list_data_templates(db, project_id)
+
+
+def delete_data_template(db, project_id: int, name: str) -> list[dict]:
+    templates = list_data_templates(db, project_id)
+    remaining = [item for item in templates if item.get("name") != name]
+    if len(remaining) == len(templates):
+        raise LookupError("数据集不存在。")
+    save_data_templates(db, project_id, remaining)
+    return remaining
 
 
 def _public_fields(value):

@@ -5,7 +5,7 @@ from hashlib import sha256
 import re
 from tempfile import NamedTemporaryFile
 
-BROWSERS = ("chromium", "firefox", "webkit")
+BROWSERS = ("chromium", "firefox", "webkit", "ego lite")
 DEFAULT_TARGET = {"browser": "chromium", "width": 1280, "height": 720}
 VISUAL_KEY = re.compile(r"[a-z0-9][a-z0-9-]{0,49}")
 _DOWNLOAD = re.compile(r"(?:case-[1-9][0-9]?-)?(?:target-(?:[1-9][0-9]?|1[0-9]{2}|2[0-3][0-9]|240)-)?"
@@ -51,12 +51,12 @@ def wcag_check(page, limit: int, profile: str) -> dict:
 def browser_targets(value) -> list[dict]:
     if value is None:
         return [DEFAULT_TARGET.copy()]
-    if not isinstance(value, list) or not 1 <= len(value) <= 12:
-        raise ValueError("浏览器矩阵须包含 1–12 个组合。")
+    if not isinstance(value, list) or not 1 <= len(value) <= 16:
+        raise ValueError("浏览器矩阵须包含 1–16 个组合。")
     targets = []
     for target in value:
         if not isinstance(target, dict) or target.get("browser") not in BROWSERS:
-            raise ValueError("浏览器须为 Chromium、Firefox 或 WebKit。")
+            raise ValueError("浏览器须为 Chromium、Firefox、WebKit 或 ego lite。")
         width, height = target.get("width"), target.get("height")
         if type(width) is not int or type(height) is not int or not 240 <= width <= 2560 or not 240 <= height <= 1800:
             raise ValueError("视口宽度须为 240–2560，高度须为 240–1800。")

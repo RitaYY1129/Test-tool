@@ -1,11 +1,11 @@
 # UI 自动化框架实施计划
 
 > 版本：2026-09-26 · 可实施设计稿  
-> 配套原型：[UI 自动化工作台](UI自动化工作台原型.html)（模拟数据，不执行真实测试）
+> 配套原型：[UI 自动化工作台](../prototypes/UI自动化工作台原型.html)（模拟数据，不执行真实测试）
 
 ## 1. 定位、继承关系与首个闭环
 
-本计划面向**被测项目的 Web 页面**。TestPilot 本身是 PySide6 桌面程序，它的桌面控件回归另行处理。现有《测试计划》要求以 Playwright 覆盖登录、创建项目、上传文件、查询结果；《phase0-多项目接口自动化框架基线》确定了“通用内核 + 项目适配 + 测试资产”和 RunManifest/RunResult v1。UI 自动化直接接入这条 Runner 链路，不复制一套项目、环境和报告系统。
+本计划面向**被测项目的 Web 页面**。TestPilot 当前是 Electron/React 桌面程序（旧 PySide6 桌面端已移除），它的桌面控件回归另行处理。现有《测试计划》要求以 Playwright 覆盖登录、创建项目、上传文件、查询结果；《phase0-多项目接口自动化框架基线》确定了“通用内核 + 项目适配 + 测试资产”和 RunManifest/RunResult v1。UI 自动化直接接入这条 Runner 链路，不复制一套项目、环境和报告系统。
 
 第一条验收链路：**选项目与环境 → 选模块/套件/数据集 → 生成受控 Manifest → UI Runner 执行 → 生成 Result、JUnit、HTML、截图与 Trace → TestPilot 按 `run_id` 归档 → 查看失败与回归差异**。先在一个 Web 项目完成 P0 只读流程和一条可清理的写入流程，再扩到多模块、多项目。
 
@@ -224,11 +224,11 @@ artifacts/<run_id>/
 
 `项目/模块 → 新建用例 → 选择页面与动作 → 添加明确断言 → 编写 CSV/JSON 数据 → 校验 → 生成暂存产物 → diff/评审 → pytest --collect-only → 试运行 → 登记用例 → 选择回归计划执行 → 报告下钻`。动作第一版限定为打开页面、点击、输入、断言可见和断言文本；复杂流程进入受评审的 Flow/POM 代码。每个步骤是带版本的结构化数据（动作、定位策略/目标、值来源、断言、风险），而非把 Python 字符串直接交给执行器。
 
-录制按钮在正式 PySide6 端启动 Playwright Python Codegen 的受控进程，目标 URL 必须来自当前项目的已登记环境。Codegen 可录制点击、输入和基础断言；导入时只解析支持的语句为**步骤草稿**，未知语句逐行提示，不执行粘贴代码。测试人员核对定位器、增加业务断言、把固定输入改为数据字段。浏览器认证状态是敏感资料，不进入脚本或 Git。Codegen 本身生成的是初稿，项目 Page Object/Flow 由模板和人工评审维护。[Playwright Python Codegen](https://playwright.dev/python/docs/codegen)
+录制按钮在当前 Electron/React 桌面端启动 Playwright Python Codegen 的受控进程，目标 URL 必须来自当前项目的已登记环境。Codegen 可录制点击、输入和基础断言；导入时只解析支持的语句为**步骤草稿**，未知语句逐行提示，不执行粘贴代码。测试人员核对定位器、增加业务断言、把固定输入改为数据字段。浏览器认证状态是敏感资料，不进入脚本或 Git。Codegen 本身生成的是初稿，项目 Page Object/Flow 由模板和人工评审维护。[Playwright Python Codegen](https://playwright.dev/python/docs/codegen)
 
 生成器固定输出 `pages/generated/<case_id>_page.py`、`tests/ui/test_<case_id>.py`、`data/ui/<case_id>.csv|json` 和生成清单（实际文件名把 ID 规范成小写下划线）。Runner 以当前项目资产根目录为工作目录，锁定 `pytest-playwright` 与 `pytest-base-url`，从已登记环境注入 `base_url`；`pytest.ini` 注册稳定 `case_id` marker。测试使用插件的 `page` fixture、按 `data_id` 参数化，页面对象封装定位器。每次生成记录模板版本、CaseSpec SHA、数据 SHA、目标路径与 diff；相同输入得到相同产物。**已有同名文件不直接覆盖**，用户先检查差异，再合并到模块共享 POM。发布门禁：字段/schema、唯一 ID、至少一个业务断言、相对路径/定位规则、数据字段引用、Secret 扫描、Python 语法、`pytest --collect-only`、目标环境试运行与清理结果。失败时保留草稿及错误，不登记为可回归用例。
 
-配套 [交互原型](UI自动化工作台原型.html)可体验左侧子导航、四层下钻、结构化步骤编辑、受限录制片段导入、CSV/JSON 校验、Python/数据文件预览与下载、选集预检、模拟执行和报告。它是静态原型；真正启动 Codegen、保存到测试资产仓库、运行 pytest 与回写 Result 属于 U2 实现。
+配套 [交互原型](../prototypes/UI自动化工作台原型.html)可体验左侧子导航、四层下钻、结构化步骤编辑、受限录制片段导入、CSV/JSON 校验、Python/数据文件预览与下载、选集预检、模拟执行和报告。它是静态原型；真正启动 Codegen、保存到测试资产仓库、运行 pytest 与回写 Result 属于 U2 实现。
 
 ## 11. 分期交付与通过条件
 

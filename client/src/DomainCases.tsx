@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState, type FormEvent } from 'react'
 import { Modal } from './Modal'
+import { resultStatus, statusLabels } from './status'
 import { api, errorMessage, type Environment } from './api'
 import { AssetTable, Icon, Notice, useEditorFocus } from './components'
 import { host } from './host'
@@ -61,14 +62,12 @@ const initialSteps: Record<Domain, Step> = {
     { at_ms: 200, signals: { powered: true }, expect_enabled: false },
   ] },
 }
-const taskStates: Record<string, string> = { running: '执行中', completed: '已完成', failed: '失败', timed_out: '超时', cancelled: '已取消' }
 const wrap = (value: Step): DraftStep => ({ key: crypto.randomUUID(), value })
 
 function lastStatus(latest: RecordItem['latest']) {
-  if (!latest) return '未执行'
-  if (latest.status === 'completed' && latest.passed !== null && latest.total > 0)
-    return latest.passed === latest.total ? '已通过' : latest.passed > 0 ? '部分通过' : '未通过'
-  return taskStates[latest.status] ?? latest.status
+  if (!latest) return '阻塞'
+  if (latest.status === 'completed' && latest.passed !== null && latest.total > 0) return latest.passed > 0 ? '通过' : '失败'
+  return statusLabels[resultStatus(latest.status)]
 }
 
 export function DomainCases({ domain, projectId, environment, caseId, openRun, editorOnly, entry, legacySource,
@@ -87,7 +86,7 @@ export function DomainCases({ domain, projectId, environment, caseId, openRun, e
   const [name, setName] = useState('')
   const [steps, setSteps] = useState(() => [wrap(initialSteps[domain])])
   const [dataSelection, setDataSelection] = useState<Record<string, boolean>>({})
-  const [editorView, setEditorView] = useState<EditorView>(caseId ? 'steps' : 'creation')
+  const [editorView, setEditorView] = useState<EditorView>(caseId ? (entry === 'settings' ? 'settings' : 'steps') : 'creation')
   const [expandedStep, setExpandedStep] = useState<string>()
   const [stepFilter, setStepFilter] = useState('')
   const [retainInputs, setRetainInputs] = useState(true)
@@ -346,7 +345,7 @@ export function DomainCases({ domain, projectId, environment, caseId, openRun, e
     else { load(); setEditing(false) }
   }
 
-  const controls = <div className="actions editor-toolbar">
+  const controls = <div className="actions editor-toolbar modal-form-footer">
           {selected?.latest && <button type="button" className="button secondary" onClick={() => openRun(selected.latest!.id)}>查看最近执行</button>}
           {!!id && <button type="button" className="button secondary" disabled={busy} onClick={() => void perform(() => select(id, true))}>复制</button>}
           {!!id && <button type="button" className="button secondary" disabled={busy} onClick={() => void perform(async () => {
@@ -364,9 +363,8 @@ export function DomainCases({ domain, projectId, environment, caseId, openRun, e
         </div>
 
   return <>{list}{(editing || editorOnly) && <Modal title={(id ? '编辑' : '新建') + label} busy={busy}
-    close={() => void perform(closeEditor)} wide toolbar={webEditor ? controls : undefined}>
+    close={() => void perform(closeEditor)} wide>
     <form id={formId} className={'panel asset-editor' + (webEditor ? ' web-case-editor' : '')} onSubmit={save}>
-      {!webEditor && <div className="panel-heading"><h3>{selected?.name ?? label}</h3>{controls}</div>}
       <Notice text={notice.text} error={notice.error} />
       {!environment?.authorized && <Notice text="运行前请在工作台保存并确认当前项目的测试环境。" />}
       <fieldset className="domain-fields" disabled={busy}>
@@ -402,6 +400,7 @@ export function DomainCases({ domain, projectId, environment, caseId, openRun, e
             <option value="ego">ego lite 浏览器</option>
           </select></label>
           {replayMode === 'ego' && <p className="subtle">在 ego lite 的独立任务空间回放，离开授权环境时停止，结束后保留最后一个标签页。视觉、无障碍与失败录像可用 Playwright。</p>}
+          {!hasVisual && <p className="subtle">视觉基线来自用例里的「比较截图」步骤。当前用例还没有该步骤，请先到执行步骤中添加，再回来勾选采集。</p>}
           <fieldset className="matrix-controls"><legend>{replayMode === 'ego' ? '窗口尺寸' : '浏览器与窗口尺寸'}</legend>
           {replayMode !== 'ego' && (['chromium', 'firefox', 'webkit'] as const).map(browser => <label key={browser}><input type="checkbox"
             checked={browsers.includes(browser)} onChange={event => setBrowsers(current => event.target.checked ? [...current, browser] : current.filter(item => item !== browser))} />{browser}</label>)}
@@ -435,7 +434,7 @@ export function DomainCases({ domain, projectId, environment, caseId, openRun, e
                 onClick={generateFromPath}>生成用例草稿</button>
             </div>
           </div><aside className="draft-path-example"><strong>登录示例</strong><pre>{pathExample}</pre>
-            <p>填写和文本校验用「 | 」分隔目标和值。至少添加一条结果校验。</p></aside></div> : <>
+            <p>填写和文本校验用「 | 」分隔目标和值。定位支持 CSS、<code className="mono">testid=</code> 和 <code className="mono">label=</code>，元素角色请在生成后的步骤编辑器中设置；至少添加一条结果校验。</p></aside></div> : <>
           <label className="field">录制起始页面<input value={recordedPath} placeholder="/login 或当前环境下的完整地址" disabled={recordingActive}
             onChange={event => setRecordedPath(event.target.value)} /></label>
           <label className="recording-samples"><input type="checkbox" checked={retainInputs} disabled={recordingActive}
@@ -506,6 +505,7 @@ export function DomainCases({ domain, projectId, environment, caseId, openRun, e
         </section>)}
         </div></>}
       </fieldset>
+      {controls}
     </form>
     {editingEnvironment && <CaseEnvironmentEditor key={editingEnvironment.name} projectId={projectId} environment={editingEnvironment}
       environments={environments} close={() => setEditingEnvironment(undefined)} select={setEditingEnvironment}

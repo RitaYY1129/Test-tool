@@ -45,7 +45,10 @@ def execute_request(method: str, base_url: str, path: str, headers: dict | None 
         raise ValueError("Base URL 必须以 http:// 或 https:// 开头")
     url = urljoin(base_url.rstrip("/") + "/", path.lstrip("/"))
     started = time.perf_counter()
-    request_options = {"headers": headers, "params": params, "timeout": timeout, "follow_redirects": False}
+    # 测试流量直连目标环境：Windows 系统代理配置（含 NO_PROXY 的 IPv6 通配项）会让
+    # httpx 在构建代理挂载表时崩溃，且代理不应拦截受控测试请求。
+    request_options = {"headers": headers, "params": params, "timeout": timeout,
+                       "follow_redirects": False, "trust_env": False}
     if body is not None:
         if content_type == "application/x-www-form-urlencoded":
             request_options["data"] = body

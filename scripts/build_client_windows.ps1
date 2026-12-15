@@ -31,7 +31,7 @@ try {
     try {
         # 只从系统目录解析系统 DLL，避免把宿主程序的同名依赖带进打包产物。
         $env:Path = "$env:SystemRoot\System32;$env:SystemRoot"
-        & $Python -m PyInstaller --noconfirm --console --name engine --paths src --exclude-module PySide6 `
+        & $Python -m PyInstaller --noconfirm --console --name engine --paths src `
             --add-data "${axeScript}:testpilot/resources" `
             --add-data "${axeLicense}:testpilot/resources/axe-core" `
             --add-data "src/testpilot/engines/ego_replay.mjs:testpilot/engines" `

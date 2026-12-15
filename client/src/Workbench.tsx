@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { api, errorMessage, type Run } from './api'
 import { Icon, Notice } from './components'
 import { formatReportTime } from './reportTime'
+import { runStatus, statusLabels, statusTones } from './status'
 
 type ProjectRun = Run & { project_id: number; project_name: string }
 export type WorkbenchData = {
@@ -10,13 +11,10 @@ export type WorkbenchData = {
   reviews: { project_id: number; project_name: string; count: number }[]
 }
 
+/** 统一三态：通过 / 失败 / 阻塞（执行中为临时态）。 */
 export function executionResult(run: Run) {
-  if (run.status === 'running') return { label: '执行中', color: 'blue' }
-  if (run.summary.stop_reason === 'timed_out') return { label: '已超时', color: 'red' }
-  if (run.summary.stopped || run.summary.stop_reason === 'cancelled') return { label: '已完成', color: 'slate' }
-  if (run.status === 'failed' || Number(run.summary.failed ?? 0) + Number(run.summary.error ?? 0) > 0)
-    return { label: '有失败', color: 'red' }
-  return { label: '已完成', color: 'green' }
+  const key = runStatus(run)
+  return { key, label: statusLabels[key], color: statusTones[key] }
 }
 
 const quickActions = [
@@ -30,14 +28,14 @@ export function Workbench({ data, projectId, createProject }: { data?: Workbench
   const projectQuery = projectId ? '?project=' + projectId : ''
   const projectActive = projectId ? data?.active[projectId] ?? 0 : 0
   const [filter, setFilter] = useState<'all' | 'active' | 'failed' | 'review'>('all')
-  const failures = data?.recent.filter(run => executionResult(run).label === '有失败')
+  const failures = data?.recent.filter(run => executionResult(run).key === 'failed')
   const activeCount = data && Object.values(data.active).reduce((total, count) => total + count, 0)
   const visible = filter === 'failed' ? failures : filter === 'active' ? data?.recent.filter(run => run.status === 'running') : data?.recent
   const pending = data?.reviews.reduce((total, row) => total + row.count, 0)
   const metrics = [
     { id: 'all', label: '最近执行', value: data?.recent.length, icon: 'history' },
     { id: 'active', label: '进行中', value: activeCount, icon: 'play' },
-    { id: 'failed', label: '有失败', value: failures?.length, icon: 'request' },
+    { id: 'failed', label: '失败', value: failures?.length, icon: 'request' },
     { id: 'review', label: '待审核', value: pending, icon: 'cases' },
   ] as const
   return <div className="request-content">

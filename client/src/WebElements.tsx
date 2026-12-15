@@ -88,7 +88,14 @@ export function WebElements({ projectId }: { projectId: number }) {
 
   {editing && <Modal title={edit.id ? '编辑页面元素' : '新建页面元素'} close={() => void perform(closeEditor)} busy={busy}>
     <form className="panel asset-editor" onSubmit={save}>
-      <div className="panel-heading"><h3>{edit.id ? edit.name : '新建页面元素'}</h3><div className="actions">
+      <Notice text={notice.text} error={notice.error} />
+      <fieldset className="domain-fields" disabled={busy}>
+        <label className="field">元素名称<input ref={nameInput} value={edit.name} maxLength={120} required onChange={event => {
+          setEdit({ ...edit, name: event.target.value }); setDirty(true)
+        }} /></label>
+        <LocatorFields locator={edit.locator} update={locator => { setEdit({ ...edit, locator }); setDirty(true) }} />
+      </fieldset>
+      <div className="modal-form-footer">
         <button type="button" className="button quiet" disabled={busy} onClick={() => void perform(closeEditor)}>返回列表</button>
         {!!edit.id && <button className="button quiet" type="button" disabled={busy} onClick={() => void perform(async () => {
           if (!(await host.confirm('确定删除这个页面元素？'))) return
@@ -99,13 +106,6 @@ export function WebElements({ projectId }: { projectId: number }) {
           setDirty(false)
         })}>删除</button>}
         <button className="button primary" disabled={busy || !items || !edit.name.trim()}>保存元素</button>
-      </div></div>
-      <Notice text={notice.text} error={notice.error} />
-      <fieldset className="domain-fields" disabled={busy}>
-        <label className="field">元素名称<input ref={nameInput} value={edit.name} maxLength={120} required onChange={event => {
-          setEdit({ ...edit, name: event.target.value }); setDirty(true)
-        }} /></label>
-        <LocatorFields locator={edit.locator} update={locator => { setEdit({ ...edit, locator }); setDirty(true) }} />
-      </fieldset>
+      </div>
     </form></Modal>}</>
 }

@@ -287,10 +287,15 @@ def _body_example(body: dict) -> tuple[Any, str]:
     return None, "application/json"
 
 
+def _usable(value: Any) -> bool:
+    """OpenAPI 导入器会把缺失的 example 写成空串，不能当作有效示例。"""
+    return value is not None and value != "" and value != [] and value != {}
+
+
 def _example_from_schema(schema: dict) -> Any:
-    if schema.get("example") is not None:
+    if _usable(schema.get("example")):
         return schema["example"]
-    if schema.get("default") is not None:
+    if _usable(schema.get("default")):
         return schema["default"]
     if "$ref" in schema:
         return {}
@@ -315,7 +320,7 @@ def _success_status(responses: dict) -> int:
 
 
 def _parameter_example(parameter: dict) -> Any:
-    if parameter.get("example") is not None:
+    if _usable(parameter.get("example")):
         return parameter["example"]
     return _example_from_schema(parameter.get("schema") or {})
 

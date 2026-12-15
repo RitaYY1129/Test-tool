@@ -5,7 +5,7 @@ export type JsonObject = Record<string, Json>
 export type Project = { id: number; name: string; environments?: number; api_cases?: number; scenarios?: number; runs?: number }
 export type Environment = { name: string; base_url: string; ui_base_url?: string; authorized: boolean; version?: string;
   owner?: string; purpose?: string; agent?: string; test_username?: string; auth_login_path?: string }
-export type Endpoint = { id: number; method: string; path: string; summary: string; module: string }
+export type Endpoint = { id: number; method: string; path: string; summary: string; module: string; websocket?: boolean }
 export type Overview = { endpoints: Endpoint[]; environments: Environment[]; templates: string[] }
 export type Request = {
   method: string
@@ -36,6 +36,7 @@ export type Run = {
   status: string
   environment: string
   started_at: string
+  finished_at?: string
   planned_total: number
   report_id: number | null
   case_names?: string[]

@@ -1,7 +1,7 @@
 import { StrictMode, useCallback, useEffect, useState, type FormEvent, type MouseEvent } from 'react'
 import { createRoot } from 'react-dom/client'
-import { api, errorMessage, pretty, type Environment, type Overview, type Project, type Run } from './api'
-import { Empty, Icon, JsonInput, Notice, ViewTabs, useEditorFocus } from './components'
+import { api, errorMessage, type Environment, type Overview, type Project, type Run } from './api'
+import { Empty, Icon, Notice, ViewTabs, useEditorFocus } from './components'
 import { Modal } from './Modal'
 import { host } from './host'
 import { CaseLibrary, RunHistory } from './Library'
@@ -26,6 +26,7 @@ import { IndustrialRead } from './IndustrialRead'
 import { Workbench, executionResult, type WorkbenchData } from './Workbench'
 import { ExecutionNodes, Integrations, SystemSettings } from './PlatformSettings'
 import { hasUnsavedChanges, useUnsavedChanges } from './unsaved'
+import { formatRunDuration } from './reportTime'
 import './style.css'
 
 const pages = [
@@ -45,6 +46,7 @@ const pages = [
   { id: 'ui-case-edit', label: 'UI 用例编辑', icon: 'browser' },
   { id: 'scenarios', label: '统一用例库', icon: 'cases' },
   { id: 'scenario-edit', label: '混编用例编辑', icon: 'cases' },
+  { id: 'scenario-reports', label: '混编执行与报告', icon: 'history' },
   { id: 'compat-matrix', label: '兼容矩阵', icon: 'browser' },
   { id: 'compat-runs', label: '兼容执行与报告', icon: 'history' },
   { id: 'visual-baselines', label: '基线图管理', icon: 'browser' },
@@ -68,22 +70,29 @@ const pages = [
 ] as const
 
 type Section = typeof pages[number]['id']
-type NavGroup = { label: string; icon: string; sections: Section[] }
-const deliveryGroups: { label: string; sections: Section[] }[] = [
-  { label: '执行与报告', sections: ['suites', 'runs', 'analytics', 'defects'] },
-  { label: '质量度量', sections: ['coverage'] },
+type NavSubgroup = { label: string; sections: Section[] }
+type NavGroup = { label: string; icon: string; sections: Section[]; subgroups?: NavSubgroup[] }
+const projectSubgroups: NavSubgroup[] = [
+  { label: '项目配置', sections: ['projects', 'releases'] },
   { label: '测试资源', sections: ['data', 'settings', 'nodes'] },
-  { label: '系统管理', sections: ['ci', 'system'] },
+]
+const qualitySubgroups: NavSubgroup[] = [
+  { label: '需求与缺陷', sections: ['requirements', 'defects'] },
+  { label: '质量分析', sections: ['coverage', 'analytics'] },
+]
+const deliverySubgroups: NavSubgroup[] = [
+  { label: '执行管理', sections: ['suites', 'runs'] },
+  { label: '工程与系统', sections: ['ci', 'system'] },
 ]
 const groups: NavGroup[] = [
   { label: '工作台', icon: 'home', sections: ['workspace'] },
-  { label: '项目中心', icon: 'folder', sections: ['projects', 'requirements', 'releases'] },
-  { label: '交付与管理', icon: 'history', sections: deliveryGroups.flatMap(item => item.sections) },
+  { label: '项目与版本', icon: 'folder', sections: projectSubgroups.flatMap(item => item.sections), subgroups: projectSubgroups },
+  { label: '质量与追溯', icon: 'cases', sections: qualitySubgroups.flatMap(item => item.sections), subgroups: qualitySubgroups },
+  { label: '交付与执行', icon: 'history', sections: deliverySubgroups.flatMap(item => item.sections), subgroups: deliverySubgroups },
   { label: '接口测试', icon: 'request', sections: ['requests', 'cases', 'api-case-edit', 'api-reports'] },
-  { label: 'UI 自动化', icon: 'browser', sections: ['ui-workbench', 'web', 'ui-case-edit'] },
-  { label: '全链路混编', icon: 'cases', sections: ['scenarios', 'scenario-edit'] },
+  { label: 'UI 自动化', icon: 'browser', sections: ['ui-workbench', 'web', 'ui-case-edit', 'visual-baselines', 'visual-review'] },
+  { label: '全链路混编', icon: 'cases', sections: ['scenarios', 'scenario-edit', 'scenario-reports'] },
   { label: '兼容性测试', icon: 'browser', sections: ['compat-matrix', 'compat-runs'] },
-  { label: '视觉回归', icon: 'browser', sections: ['visual-baselines', 'visual-review'] },
   { label: '无障碍测试', icon: 'browser', sections: ['a11y-scans', 'a11y-issues'] },
   { label: '性能测试', icon: 'history', sections: ['performance', 'perf-reports'] },
   { label: '数据测试', icon: 'cases', sections: ['erp', 'data-reconciliation'] },
@@ -238,7 +247,6 @@ function App() {
     const updated = await api<Overview>('/projects/' + projectId)
     setOverview(current => current?.projectId === projectId ? { projectId, data: updated } : current)
   }
-  const deliveryGroup = deliveryGroups.find(item => item.sections.includes(page.id))
   const group = groups.find(item => item.sections.includes(page.id)) ?? groups[0]
   const currentEditor = editorTitle?.key === editorKey ? editorTitle.name : ''
   const faultRun = workbench?.recent.find(run => run.status === 'running' && run.summary.domain === 'fault')
@@ -280,25 +288,19 @@ function App() {
       <nav aria-label="主导航" id="primary-navigation" className="navigation-groups">
         {groups.map((item, index) => {
           const open = expansion ? expansion.group === item.label && expansion.open : group === item
-          const direct = item.sections[0] === 'workspace' || item.sections[0] === 'coverage'
+          const direct = item.sections[0] === 'workspace'
           return <div className="navigation-group" key={item.label}>
             {navigationDividers[item.label] && <p className="navigation-divider">{navigationDividers[item.label]}</p>}
-            {direct ? <a className="navigation-heading" href={href(item.sections[0])} aria-current={group === item ? 'page' : undefined}>
+            {direct ? <a className="navigation-heading" href={href(item.sections[0])} aria-current={group === item ? 'page' : undefined}
+              data-active={group === item || undefined}>
               <Icon name={item.icon} size={17} /><span>{item.label}</span>
             </a> : <button type="button" className="navigation-heading" aria-expanded={open} aria-controls={'navigation-' + index}
+              data-active={group === item || undefined}
               onClick={() => setExpansion({ group: item.label, open: !open })}>
-              <Icon name={item.icon} size={17} /><span>{item.label}</span><Icon name="chevron" size={13} />
+              <Icon name={item.icon} size={17} /><span>{item.label}</span>
             </button>}
             {!direct && <div id={'navigation-' + index} className="navigation-links" hidden={!open}>
-              {item.sections[0] === 'suites' ? <div className="delivery-navigation">
-                {deliveryGroups.map(delivery => delivery.sections.length === 1 ?
-                  <a className="side-link" key={delivery.label} href={href(delivery.sections[0])} aria-current={delivery === deliveryGroup ? 'page' : undefined}>{delivery.label}</a> :
-                  <details key={delivery.label} open={delivery === deliveryGroup}>
-                    <summary className="side-link delivery-row" data-current={delivery === deliveryGroup || undefined}>{delivery.label}</summary>
-                    <div>{delivery.sections.map(section => <a key={section} className="side-link" href={href(section)}
-                      aria-current={section === page.id ? 'page' : undefined}>{pages.find(route => route.id === section)?.label}</a>)}</div>
-                  </details>)}
-              </div> : item.sections.filter(section => section !== 'ui-case-edit' && (!editorSections.includes(section) || section === page.id)).map(section => <a key={section} href={href(section)} className="side-link"
+              {item.sections.filter(section => section !== 'ui-case-edit' && (!editorSections.includes(section) || section === page.id)).map(section => <a key={section} href={href(section)} className="side-link"
                 aria-current={section === page.id || (section === 'web' && page.id === 'ui-case-edit') ? 'page' : undefined}>{pages.find(route => route.id === section)?.label}</a>)}
             </div>}
           </div>
@@ -333,6 +335,7 @@ function App() {
         <a className="table-link" href={'#runs?project=' + faultRun.project_id + '&run=' + faultRun.id + '&view=active'}>查看或停止</a>
       </aside>}
       <main className="page" id="main-content" tabIndex={-1}>
+        <h2 className="sr-only">主内容</h2>
         {connection !== 'online' && <Notice text={connection === 'offline' ? '本地测试引擎已断开，正在尝试重连。' : '正在连接本地测试引擎…'} error={connection === 'offline'} />}
         <Notice text={error} error />
         {creating && <Modal title="新建项目" close={closeProjectForm} busy={working}>
@@ -401,7 +404,8 @@ function Workspace({ project, nav, overview, environment, refresh, selectEnviron
   function openRun(id: number, module = nav.module, runView = '') {
     const destination = page === 'ui-case-edit' || page === 'web' || page === 'ui-workbench' ? 'ui-workbench'
       : page === 'cases' || page === 'api-case-edit' ? 'api-reports'
-      : ['perf-reports', 'compat-runs', 'api-reports'].includes(page) ? page : 'runs'
+      : ['perf-reports', 'compat-runs', 'api-reports', 'scenario-reports'].includes(page) ? page
+      : page === 'scenarios' || page === 'scenario-edit' ? 'scenario-reports' : 'runs'
     location.hash = destination + '?project=' + project.id + '&run=' + id
       + (module ? '&module=' + encodeURIComponent(module) : '') + (runView ? '&view=' + runView : '')
   }
@@ -418,7 +422,7 @@ function Workspace({ project, nav, overview, environment, refresh, selectEnviron
   return <>
     {page === 'settings' && <>
       <div className="view-controls"><ViewTabs label="环境与变量视图" selected={view}
-        options={views('settings', [['', '运行环境'], ['variables', '变量'], ['accounts', '账号池']])} /></div>
+        options={views('settings', [['', '运行环境'], ['variables', '接口变量'], ['accounts', '账号池']])} /></div>
       {view === 'variables' ? <EnvironmentVariables key={environment?.name} projectId={project.id} environment={environment} /> :
       <EnvironmentForm key={environment?.name + ':' + view} path={path} environment={environment} environments={overview.environments}
         refresh={refresh} accounts={view === 'accounts'} creating={view === 'new'} newHref={'#settings?project=' + project.id + '&view=new'}
@@ -428,18 +432,18 @@ function Workspace({ project, nav, overview, environment, refresh, selectEnviron
         }} />}
     </>}
     {page === 'requests' && <RequestPanel key={endpoint} projectId={project.id} initialEndpoint={endpoint}
-      endpoints={overview.endpoints} environment={environment} templates={overview.templates}
+      endpoints={overview.endpoints} environment={environment} templates={overview.templates} refresh={refresh}
       importAction={<OpenApiImport projectPath={path} refresh={refresh} />} />}
     {page === 'cases' && <CaseLibrary key={view + ':' + caseId} caseId={caseId} draftOnly={view === 'draft'} projectId={project.id} endpoints={overview.endpoints} environment={environment} openRun={openRun} />}
     {page === 'api-case-edit' && <>
       <CaseLibrary projectId={project.id} endpoints={overview.endpoints} environment={environment} openRun={openRun} draftOnly={false} />
       <ApiCaseEditor key={caseId} projectId={project.id} caseId={caseId} onTitle={setTitle} close={() => closeEditor('cases')} />
     </>}
-    {page === 'suites' && <>
-      <div className="view-controls"><ViewTabs label="测试计划视图" selected={view} options={views('suites', [['', '套件'], ['scheduled', '定时任务']])} /></div>
-      {view === 'scheduled' ? <SuiteSchedules projectId={project.id} environments={overview.environments} /> :
-        <Suites key={suiteId} projectId={project.id} environment={environment} suiteId={suiteId} openRun={openRun} />}
-    </>}
+    {page === 'suites' && (view === 'scheduled'
+      ? <SuiteSchedules projectId={project.id} environments={overview.environments}
+          toolbar={<ViewTabs label="测试计划视图" selected={view} options={views('suites', [['', '套件'], ['scheduled', '定时任务']])} />} />
+      : <Suites key={suiteId} projectId={project.id} environment={environment} suiteId={suiteId} openRun={openRun}
+          toolbar={<ViewTabs label="测试计划视图" selected={view} options={views('suites', [['', '套件'], ['scheduled', '定时任务']])} />} />)}
     {page === 'scenarios' && <CaseCatalog key={page} projectId={project.id} />}
     {(page === 'web' || (page === 'ui-workbench' && !runId && view !== 'active')) && <CaseCatalog key={page} projectId={project.id} uiOnly workbench={page === 'ui-workbench'} />}
     {page === 'scenario-edit' && <><CaseCatalog projectId={project.id} />
@@ -458,17 +462,14 @@ function Workspace({ project, nav, overview, environment, refresh, selectEnviron
       <Reliability key={page} page={page} projectId={project.id} environment={environment} openRun={openRun} />}
     {(page === 'visual-baselines' || page === 'visual-review' || page === 'a11y-scans' || page === 'a11y-issues') &&
       <BrowserEvidence key={page} view={page} projectId={project.id} environment={environment} />}
-    {(page === 'runs' || page === 'perf-reports' || page === 'compat-runs' || page === 'ui-workbench' || page === 'api-reports') && <RunHistory key={page + ':' + nav.module} projectId={project.id} runId={runId}
-      selectRun={openRun} view={view} initialModule={page === 'perf-reports' ? 'performance' : nav.module} path={page} />}
+    {(page === 'runs' || page === 'perf-reports' || page === 'compat-runs' || page === 'ui-workbench' || page === 'api-reports' || page === 'scenario-reports') && <RunHistory key={page + ':' + nav.module} projectId={project.id} runId={runId}
+      selectRun={openRun} view={view} initialModule={page === 'perf-reports' ? 'performance' : page === 'scenario-reports' ? 'mixed' : nav.module} path={page} />}
     {page === 'releases' && <Releases projectId={project.id} environments={overview.environments} />}
     {page === 'analytics' && <Trends projectId={project.id} />}
     {(page === 'coverage' || page === 'requirements' || page === 'defects') &&
       <Coverage key={page + ':' + view + ':' + release + ':' + item} projectId={project.id} openRun={openRun}
         mode={page} initialRelease={release} initialItem={item} view={view} />}
-    {page === 'data' && <div className="request-content">
-      <DataFactory projectId={project.id} templates={overview.templates} refresh={refresh} />
-      <TemplateSettings path={path} names={overview.templates} refresh={refresh} />
-    </div>}
+    {page === 'data' && <DataFactory projectId={project.id} refresh={refresh} />}
   </>
 }
 
@@ -496,11 +497,12 @@ function ProjectOverview({ projectId, overview }: { projectId: number; overview:
     </div>
     <section className="panel project-activity"><div className="panel-heading"><h3>最近执行</h3><a className="button secondary" href={href('suites')}><Icon name="play" size={15} />准备回归</a></div>
     {data?.recent.length ? <div className="table-scroll"><table>
-      <thead><tr><th>任务</th><th>环境</th><th>结论</th></tr></thead>
+      <thead><tr><th>任务</th><th>环境</th><th>耗时</th><th>结论</th></tr></thead>
       <tbody>{data.recent.slice(0, 5).map(run => {
         const result = executionResult(run)
         return <tr key={run.id}><td><a className="table-link" href={href('runs') + '&run=' + run.id}>{run.label || '接口回归测试'}</a></td>
-          <td>{run.environment || '—'}</td><td><span className={'badge ' + result.color}>{result.label}</span></td></tr>
+          <td>{run.environment || '—'}</td><td className="mono subtle">{formatRunDuration(run.started_at, run.finished_at)}</td>
+          <td><span className={'badge ' + result.color}>{result.label}</span></td></tr>
       })}</tbody>
     </table></div> : <p className="project-activity-empty"><Icon name="history" size={18} />{data ? '本项目还没有执行记录' : error ? '无法加载执行记录' : '正在加载执行记录…'}</p>}
     </section>
@@ -530,51 +532,6 @@ function OpenApiImport({ projectPath, refresh }: { projectPath: string; refresh:
   </>
 }
 
-function TemplateSettings({ path, names, refresh }: { path: string; names: string[]; refresh: () => Promise<void> }) {
-  const [text, setText] = useState<string>()
-  const [busy, setBusy] = useState(false)
-  const [notice, setNotice] = useState({ text: '', error: false })
-
-  async function edit() {
-    setBusy(true)
-    try {
-      const result = await api<{ templates: unknown[] }>(path + '/templates')
-      setText(pretty(result.templates))
-      setNotice({ text: '', error: false })
-    } catch (error) { setNotice({ text: errorMessage(error), error: true }) }
-    finally { setBusy(false) }
-  }
-
-  async function save() {
-    setBusy(true)
-    try {
-      let templates: unknown
-      try { templates = JSON.parse(text ?? '[]') }
-      catch { throw new Error('数据模板必须是有效的 JSON 数组。') }
-      await api(path + '/templates', { templates })
-      await refresh()
-      setText(undefined)
-      setNotice({ text: '已保存项目数据模板。', error: false })
-    } catch (error) { setNotice({ text: errorMessage(error), error: true }) }
-    finally { setBusy(false) }
-  }
-
-  return <section className="panel template-settings">
-    <div className="panel-heading"><div><h3>项目数据模板</h3><span className="subtle">{names.length ? names.join('、') : '暂无模板'}</span></div>
-      {text === undefined && <button className="button secondary" disabled={busy} onClick={() => void edit()}>编辑模板</button>}
-    </div>
-    {text !== undefined && <Modal title="编辑数据模板" busy={busy} close={() => setText(undefined)}><div className="editor-content">
-      <JsonInput label="模板配置" value={text} onChange={setText} />
-      <div className="actions">
-        <button className="button primary" disabled={busy} onClick={() => void save()}>保存模板</button>
-        <button className="button secondary" disabled={busy} onClick={() => setText(undefined)}>取消</button>
-      </div>
-      <Notice text={notice.text} error={notice.error} />
-    </div></Modal>}
-    {text === undefined && <Notice text={notice.text} error={notice.error} />}
-  </section>
-}
-
 function EnvironmentForm({ path, environment, environments, refresh, accounts, creating, onCreated, close, newHref, useEnvironment }: {
   path: string; environment?: Environment; environments: Environment[]; refresh: () => Promise<void>; accounts: boolean
   creating: boolean; onCreated: (name: string) => void; close: () => void; newHref: string; useEnvironment: (name: string) => void
@@ -593,6 +550,7 @@ function EnvironmentForm({ path, environment, environments, refresh, accounts, c
   })
   const [busy, setBusy] = useState(false)
   const [editing, setEditing] = useState(false)
+  const [deleting, setDeleting] = useState<Environment>()
   const [notice, setNotice] = useState({ text: '', error: false })
   const usernameChanged = username.trim() !== (target?.test_username ?? '')
   useUnsavedChanges((creating || editing) && (usernameChanged || !!password || name !== (target?.name ?? '') ||
@@ -631,6 +589,19 @@ function EnvironmentForm({ path, environment, environments, refresh, accounts, c
     if (creating) { close(); return }
     setUsername(''); setPassword(''); setNotice({ text: '', error: false }); setEditing(false)
   }
+  async function remove(item: Environment) {
+    setBusy(true)
+    setNotice({ text: '', error: false })
+    try {
+      await api(path + '/environment', { action: 'delete', name: item.name, confirmed: true })
+      await refresh()
+      const remaining = environments.filter(row => row.name !== item.name)
+      if (item.name === environment?.name && remaining[0]) useEnvironment(remaining[0].name)
+      setDeleting(undefined)
+      setNotice({ text: '已删除运行环境「' + item.name + '」。', error: false })
+    } catch (error) { setNotice({ text: errorMessage(error), error: true }) }
+    finally { setBusy(false) }
+  }
   const title = creating ? '新建环境' : accounts ? '更新测试账号' : '编辑运行环境'
   const form = <Modal title={title} close={cancel} busy={busy}>
     <form className="environment-form" onSubmit={save}>
@@ -668,8 +639,21 @@ function EnvironmentForm({ path, environment, environments, refresh, accounts, c
         <td className="environment-address">{item.ui_base_url || (item.base_url ? '沿用 API 地址' : '未配置')}</td><td>{item.test_username || '未登记'}</td>
         <td><span className={'badge ' + (item.authorized ? 'green' : 'slate')}>{item.authorized ? '已授权' : '待授权'}</span></td>
         <td><div className="actions"><button type="button" className="button quiet" onClick={() => edit(item)}>{accounts ? '更新账号' : '编辑环境'}</button>
-          {item.name !== environment?.name && <button type="button" className="button quiet" onClick={() => useEnvironment(item.name)}>切换使用</button>}</div></td></tr>)}</tbody>
+          {item.name !== environment?.name && <button type="button" className="button quiet" onClick={() => useEnvironment(item.name)}>切换使用</button>}
+          {!accounts && <button type="button" className="button quiet danger-text" disabled={busy || environments.length <= 1}
+            title={environments.length <= 1 ? '至少需要保留一个运行环境' : undefined}
+            onClick={() => { setNotice({ text: '', error: false }); setDeleting(item) }}>删除</button>}</div></td></tr>)}</tbody>
     </table></div> : <Empty title="暂无运行环境" />}
+    {deleting && <Modal title="删除运行环境" busy={busy} close={() => setDeleting(undefined)}>
+      <div className="environment-form">
+        <p>将删除「{deleting.name}」的环境地址、请求头、变量与加密密钥，且无法恢复。</p>
+        <p className="subtle">{deleting.name === environment?.name ? '该环境正在使用，删除后会切换到其他环境。' : '历史执行记录会保留，但不再能按该环境重新执行。'}</p>
+        <Notice text={notice.text} error={notice.error} />
+        <div className="modal-form-footer"><button type="button" className="button secondary" disabled={busy}
+          onClick={() => setDeleting(undefined)}>取消</button>
+          <button type="button" className="button danger" disabled={busy} onClick={() => void remove(deleting)}>确认删除</button></div>
+      </div>
+    </Modal>}
     {editing || creating ? form : <Notice text={notice.text} error={notice.error} />}
   </section>
 }

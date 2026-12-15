@@ -18,6 +18,7 @@ from testpilot.common.security import redact
 from testpilot.engines.assertions import evaluate
 from testpilot.engines.authentication import auth_headers, relative_path
 from testpilot.engines.browser_checks import VISUAL_KEY, WCAG_PROFILES, accessibility_check, artifact_type, visual_check, wcag_check
+from testpilot.engines.database_adapters import assert_single_read
 from testpilot.engines.domain_checks import reconcile_amount, simulate_interlock, validate_interlock
 from testpilot.engines.http_engine import execute_request
 from testpilot.engines.k6_runner import run_k6, validate_k6
@@ -25,7 +26,7 @@ from testpilot.engines.reliability import intercept_fault
 from testpilot.engines.task_control import TaskControl, TaskInterrupted
 from testpilot.engines.ui_recorded_data import MAX_DATA_ROWS, MAX_INPUT_LENGTH
 from testpilot.engines.variables import VARIABLE, extract_values, resolve
-from testpilot.engines.workflow_runner import SqliteTestDatabase
+from testpilot.engines.workflow_runner import SqliteTestDatabase, WorkflowError
 
 LOCATOR_ACTIONS = {"click", "fill", "select", "press_enter", "expect_visible", "expect_hidden", "expect_text", "extract_text"}
 _UI_ACTIONS = LOCATOR_ACTIONS | {"goto", "reload", "expect_title", "visual", "accessibility"}
@@ -56,6 +57,27 @@ def scenario_domain(steps: list[dict]) -> str:
     return {frozenset({"ui"}): "web", frozenset({"sql"}): "erp",
             frozenset({"simulation"}): "industrial", frozenset({"performance"}): "performance"}.get(
                 frozenset(step["kind"] for step in steps), "mixed")
+
+
+def step_failure_message(exc: BaseException, step: dict, timed_out: bool) -> str:
+    """把底层异常转成用户可据此修正用例的中文提示，不暴露实现细节。"""
+    if isinstance(exc, ValueError):
+        message = str(exc).strip()
+        return message[:500] if message else "步骤配置无效，请检查步骤参数。"
+    detail = str(exc).lower()
+    if any(token in detail for token in ("unknown engine", "while parsing selector", "not a valid selector", "unexpected token")):
+        return "元素定位表达式无效，请检查定位方式与定位值。"
+    if "strict mode violation" in detail:
+        return "定位值匹配到多个页面元素，请改用更精确的定位方式或定位值。"
+    if timed_out:
+        if step.get("kind") == "ui" and step.get("locator"):
+            return "等待页面元素或操作超时，请核对本步骤的元素定位和页面状态。"
+        if step.get("kind") == "api":
+            return "接口请求超时，请检查被测服务响应和超时设置。"
+        return "操作超时，请检查服务响应和步骤配置。"
+    if "net::err_" in detail or "navigation failed" in detail or "err_connection" in detail:
+        return "页面打开失败，请检查页面路径、UI 客户端地址和被测服务状态。"
+    return f"步骤执行失败（{type(exc).__name__}）。"
 
 
 def _object(value, label: str) -> dict:
@@ -169,8 +191,10 @@ def validate_steps(steps, verify_request) -> bool:
             writes |= request["method"] not in {"GET", "HEAD", "OPTIONS"}
         elif kind == "sql":
             query = _text(step.get("query"), "SQL 查询")
-            if query.lstrip().split(maxsplit=1)[0].upper() not in {"SELECT", "WITH"}:
-                raise ValueError("SQL 步骤仅支持 SELECT 或 WITH 查询。")
+            try:
+                assert_single_read(query)
+            except WorkflowError as exc:
+                raise ValueError(str(exc)) from None
             if not isinstance(step.get("params", []), list):
                 raise ValueError("SQL 参数须为数组。")
             if len({"equals", "row_count", "decimal"} & step.keys()) != 1:
@@ -279,20 +303,20 @@ def _api_step(step, runtime, variables, verify_request, timeout):
 
 
 def _sql_step(step, params, expected, database, task):
-    with closing(database.connect()) as connection:
-        connection.set_progress_handler(lambda: int(task.is_set()), 1000)
-        if "row_count" in step:
-            count = connection.execute(f"SELECT COUNT(*) FROM ({step['query'].strip().rstrip(';')})", params).fetchone()[0]
-            actual = count
-        else:
-            row = connection.execute(step["query"], params).fetchone()
-            actual = row[0] if row else None
-            if isinstance(actual, bytes):
-                actual = actual.hex()
-            elif isinstance(actual, float) and str(actual) in {"inf", "-inf", "nan"}:
-                actual = str(actual)
-            if row is None:
-                return {"status": "failed", "expected": expected, "actual": None, "message": "查询未返回行。"}
+    if task.is_set():
+        raise TaskInterrupted()
+    if "row_count" in step:
+        rows = database.query(f"SELECT COUNT(*) FROM ({step['query'].strip().rstrip(';')})", params)
+        actual = next(iter(rows[0].values())) if rows else None
+    else:
+        rows = database.query(step["query"], params)
+        if not rows:
+            return {"status": "failed", "expected": expected, "actual": None, "message": "查询未返回行。"}
+        actual = next(iter(rows[0].values()))
+        if isinstance(actual, bytes):
+            actual = actual.hex()
+        elif isinstance(actual, float) and str(actual) in {"inf", "-inf", "nan"}:
+            actual = str(actual)
     return {"status": "passed" if type(actual) is type(expected) and actual == expected else "failed",
             "expected": expected, "actual": actual}
 
@@ -422,10 +446,8 @@ def run_scenario(name: str, steps: list[dict], runtime: dict, client, database: 
                               message=f"请安装 {target['browser']} 浏览器、Playwright 和视觉测试依赖。")
             except Exception as exc:
                 timed_out = isinstance(exc, httpx.TimeoutException) or type(exc).__name__ == "TimeoutError"
-                message = f"步骤执行失败（{type(exc).__name__}）。"
-                if timed_out and kind == "ui" and step.get("locator"):
-                    message = "等待页面元素或操作超时，请核对本步骤的元素定位和页面状态。"
-                result.update(status="error", failure_kind="timeout" if timed_out else "engine", message=message)
+                result.update(status="error", failure_kind="timeout" if timed_out else "engine",
+                              message=step_failure_message(exc, step, timed_out))
             result["elapsed_ms"] = round((monotonic() - step_started) * 1000)
             status = result["status"]
             if status != "skipped":

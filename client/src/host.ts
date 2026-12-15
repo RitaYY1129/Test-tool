@@ -19,6 +19,7 @@ interface Host {
   confirm(message: string): Promise<boolean>
   reportUrl(projectId: number, reportId: number, source?: 'workflow' | 'evidence' | 'runner'): string
   artifactUrl(projectId: number, taskId: number, name: string): string
+  attachmentUrl(projectId: number, id: string): string
   junitUrl(projectId: number, taskId: number): string
 }
 
@@ -27,6 +28,7 @@ const reportUrl: Host['reportUrl'] = (projectId, reportId, source) =>
   apiPrefix + '/projects/' + projectId + '/reports/' + (source ? source + '/' : '') + reportId
 const artifactUrl = (projectId: number, taskId: number, name: string) =>
   apiPrefix + '/projects/' + projectId + '/tasks/' + taskId + '/artifacts/' + encodeURIComponent(name)
+const attachmentUrl = (projectId: number, id: string) => apiPrefix + '/projects/' + projectId + '/attachments/' + encodeURIComponent(id)
 const junitUrl = (projectId: number, taskId: number) => apiPrefix + '/projects/' + projectId + '/tasks/' + taskId + '/junit'
 
 function pickBrowserOpenApi(): Promise<OpenApiFile | undefined> {
@@ -66,6 +68,7 @@ const browserHost: Host = {
   async confirm(message) { return window.confirm(message) },
   reportUrl,
   artifactUrl,
+  attachmentUrl,
   junitUrl,
 }
 
@@ -81,6 +84,7 @@ function desktopHost(bridge: DesktopBridge): Host {
     confirm: message => bridge.confirm(message),
     reportUrl,
     artifactUrl,
+    attachmentUrl,
     junitUrl,
   }
 }

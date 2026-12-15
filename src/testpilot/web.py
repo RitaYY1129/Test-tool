@@ -25,6 +25,7 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Event, Lock, Thread
 from urllib.parse import unquote, urljoin, urlsplit
+from uuid import uuid4
 from zipfile import BadZipFile, ZipFile
 
 import httpx
@@ -35,10 +36,13 @@ from testpilot.common.security import SecretStore, redact, split_sensitive
 from testpilot.engines.assertions import evaluate
 from testpilot.engines.authentication import AuthenticatedClient, load_environment, relative_path
 from testpilot.engines.batch_runner import run_cases
-from testpilot.engines.data_templates import bind_request_data, list_data_templates, prepare_data_rows, save_data_templates
+from testpilot.engines.data_templates import (bind_request_data, delete_data_template, list_data_templates,
+                                             prepare_data_rows, save_data_template, save_data_templates, template_summary)
 from testpilot.engines.data_factory import generate_rows
 from testpilot.engines.ego_replay import ego_executable, run_ego_scenario
 from testpilot.engines.browser_checks import artifact_type, browser_targets
+from testpilot.engines.database_adapters import SUPPORTED_BACKENDS, create_database_adapter, validate_connection
+from testpilot.engines.workflow_runner import WorkflowError
 from testpilot.engines.scenario import LOCATOR_ACTIONS, run_scenario, scenario_domain, validate_locator, validate_steps
 from testpilot.engines.ui_case_assets import parse_codegen_steps
 from testpilot.engines.ui_path import build_ui_path, environment_path
@@ -54,7 +58,7 @@ from testpilot.parsers.completeness_checker import check_completeness
 from testpilot.parsers.openapi_parser import OpenApiParser
 from testpilot.notifications import notify_project, project_channel
 from testpilot.reports.generator import generate_report
-from testpilot.reports.coverage import analyze_coverage, update_catalog
+from testpilot.reports.coverage import analyze_coverage, project_cases, update_catalog
 from testpilot.reports.browser_evidence import decide_visual, evidence_rows, list_baselines, triage_accessibility
 from testpilot.reports import ci_feedback
 from testpilot.reports import validation_tools
@@ -69,6 +73,21 @@ _READ_METHODS = {"GET", "HEAD", "OPTIONS"}
 _METHODS = _READ_METHODS | {"POST", "PUT", "PATCH", "DELETE"}
 _PROJECT_ROUTE = re.compile(r"/api/projects/(\d+)(?:/(.*))?")
 _SIZE_LIMIT = 10 * 1024 * 1024
+_ATTACHMENT_LIMIT = 2 * 1024 * 1024
+_ATTACHMENT_TYPES = {
+    "image/png": (b"\x89PNG\r\n\x1a\n",),
+    "image/jpeg": (b"\xff\xd8\xff",),
+    "image/gif": (b"GIF87a", b"GIF89a"),
+    "image/webp": (b"RIFF",),
+}
+_ATTACHMENT_SUFFIX = {"image/png": ".png", "image/jpeg": ".jpg", "image/gif": ".gif", "image/webp": ".webp"}
+_ATTACHMENT_NAME = re.compile(r"[0-9a-f]{32}\.(?:png|jpg|gif|webp)")
+_DOMAIN_DEFECT_KIND = {
+    "api": "接口", "web": "UI", "performance": "性能", "accessibility": "无障碍", "compatibility": "兼容性",
+    "visual": "视觉", "erp": "数据", "industrial": "工业", "mixed": "混编", "suite": "套件",
+    "fault": "故障", "reliability": "可靠性",
+}
+_STEP_DEFECT_KIND = {"api": "接口", "ui": "UI", "sql": "数据", "simulation": "工业", "performance": "性能"}
 _REPORT_TYPES = {
     "api": "接口测试报告", "web": "UI 自动化报告", "compatibility": "兼容性测试报告",
     "visual": "视觉回归报告", "accessibility": "无障碍测试报告", "erp": "数据对账报告",
@@ -101,6 +120,27 @@ def _environment_url(payload: dict, key: str = "base_url") -> str:
     if url.scheme not in {"http", "https"} or not url.hostname or url.username or url.password or url.query or url.fragment:
         raise ValueError("请输入有效的 HTTP 或 HTTPS 测试环境地址。")
     return value
+
+
+def _case_address(payload: dict, key: str) -> str:
+    """用例级地址覆盖：与运行环境地址使用同一套严格校验，留空表示沿用环境。"""
+    value = payload.get(key, "")
+    if value is None:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{key} 须为 http 或 https 地址。")
+    value = value.strip()
+    if not value:
+        return ""
+    if len(value) > 2000:
+        raise ValueError(f"{key} 最多 2000 字。")
+    try:
+        port = urlsplit(value).port
+    except ValueError:
+        raise ValueError(f"{key} 的端口无效。") from None
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"{key} 的端口无效。")
+    return _environment_url({key: value}, key)
 
 
 def _environment_addresses(payload: dict, previous: dict | None = None) -> tuple[str, str]:
@@ -161,6 +201,24 @@ def _requirement_document(payload: dict) -> dict:
     return {"title": Path(name).stem[:200], "description": text, "source": name[:240]}
 
 
+def _websocket_endpoint(row: dict) -> bool:
+    """识别 OpenAPI 中通过 101 升级或标注为 WebSocket 的接口。"""
+    try:
+        definition = json.loads(row.get("definition_json") or "{}")
+    except (ValueError, TypeError):
+        definition = {}
+    if any(str(code).startswith("101") for code in (definition.get("responses") or {})):
+        return True
+    text = " ".join(str(value or "") for value in (
+        definition.get("summary"), row.get("summary"), row.get("path"))).lower()
+    return "websocket" in text or text.endswith("/ws")
+
+
+def _release_sort_key(release: str):
+    """按自然序比较版本号，避免 V1.10 被排在 V1.9 之前。"""
+    return [(0, int(part)) if part.isdigit() else (1, part.lower()) for part in re.split(r"(\d+)", release) if part]
+
+
 def _ids(payload: dict) -> list[int]:
     values = payload.get("ids")
     if not isinstance(values, list) or not values or any(type(value) is not int or value < 1 for value in values):
@@ -173,6 +231,7 @@ class Workspace:
         self.db = db
         self.lock = Lock()
         self.jobs: dict[int, tuple[TaskControl, Thread]] = {}
+        self._auth_clients: dict[tuple[int, str], AuthenticatedClient] = {}
         self.probe_jobs: set[int] = set()
         self.recorder: Recorder | None = None
 
@@ -201,7 +260,8 @@ class Workspace:
 
     def overview(self, project_id: int) -> dict:
         endpoints = [
-            {k: row[k] for k in ("id", "method", "path", "summary", "module")}
+            {**{k: row[k] for k in ("id", "method", "path", "summary", "module")},
+             "websocket": _websocket_endpoint(row)}
             for row in self.db.list_endpoints(project_id)
         ]
         environments = [
@@ -262,7 +322,150 @@ class Workspace:
             self.db.save_environment(project_id, name, base_url, headers, variables, secret,
                                      capabilities=capabilities | {"profile": profile},
                                      authorized=None if accounts_only else authorized, ui_base_url=ui_url)
+        self._auth_clients.pop((project_id, name), None)
         return {"name": name, "base_url": base_url, "ui_base_url": ui_url, "authorized": authorized, **profile}
+
+    def delete_environment(self, project_id: int, payload: dict) -> dict:
+        name = _text(payload, "name")
+        if payload.get("confirmed") is not True:
+            raise ValueError("请确认删除该运行环境。")
+        with self.lock:
+            rows = self.db.list_environments(project_id)
+            if not any(row["name"] == name for row in rows):
+                raise LookupError("运行环境不存在。")
+            if len(rows) <= 1:
+                raise ValueError("至少需要保留一个运行环境。")
+            self.db.delete_environment(project_id, name)
+            self.db.audit(project_id, "environment_deleted", {"name": name})
+        return {"deleted": True, "name": name}
+
+    def attachment_dir(self, project_id: int) -> Path:
+        folder = self.db.path.parent / "attachments" / str(project_id)
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder
+
+    def save_attachment(self, project_id: int, payload: dict) -> dict:
+        self.project(project_id)
+        name = Path(_text(payload, "name")).name
+        kind = _text(payload, "type")
+        if kind not in _ATTACHMENT_TYPES:
+            raise ValueError("缺陷附件仅支持 PNG、JPEG、GIF 或 WebP 图片。")
+        content = _text(payload, "content")
+        if len(content) > 2_900_000:
+            raise ValueError("单张图片不能超过 2 MB。")
+        try:
+            data = b64decode(content, validate=True)
+        except (Base64Error, ValueError):
+            raise ValueError("图片内容不是有效的 Base64。") from None
+        if not data or len(data) > _ATTACHMENT_LIMIT:
+            raise ValueError("单张图片不能超过 2 MB。")
+        if not any(data.startswith(signature) for signature in _ATTACHMENT_TYPES[kind]):
+            raise ValueError("图片内容与声明的格式不一致。")
+        if kind == "image/webp" and data[8:12] != b"WEBP":
+            raise ValueError("图片内容与声明的格式不一致。")
+        identifier = uuid4().hex + _ATTACHMENT_SUFFIX[kind]
+        (self.attachment_dir(project_id) / identifier).write_bytes(data)
+        return {"id": identifier, "name": name[:120], "size": len(data), "type": kind}
+
+    def _store_attachment(self, project_id: int, name: str, data: bytes, kind: str) -> dict:
+        identifier = uuid4().hex + _ATTACHMENT_SUFFIX[kind]
+        (self.attachment_dir(project_id) / identifier).write_bytes(data)
+        return {"id": identifier, "name": Path(name).name[:120] or "执行截图", "size": len(data), "type": kind}
+
+    def _run_screenshots(self, project_id: int, run_id: int, limit: int = 2) -> list[dict]:
+        folder = self.db.path.parent / "reports" / "task-artifacts" / str(run_id)
+        if not folder.is_dir():
+            return []
+        stored, seen = [], set()
+        for file in sorted(folder.glob("*.png")):
+            try:
+                data = file.read_bytes()
+            except OSError:
+                continue
+            if not data or len(data) > _ATTACHMENT_LIMIT or not data.startswith(_ATTACHMENT_TYPES["image/png"][0]):
+                continue
+            digest = sha256(data).hexdigest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            stored.append(self._store_attachment(project_id, file.name, data, "image/png"))
+            if len(stored) >= limit:
+                break
+        return stored
+
+    @staticmethod
+    def _defect_kind(domain: str, result: dict) -> str:
+        for step in result.get("steps") or []:
+            if step.get("status") in {"failed", "error"}:
+                return _STEP_DEFECT_KIND.get(str(step.get("kind")), _DOMAIN_DEFECT_KIND.get(domain, "功能"))
+        return _DOMAIN_DEFECT_KIND.get(domain, "功能")
+
+    @staticmethod
+    def _defect_reason(result: dict) -> str:
+        if result.get("error"):
+            return str(result["error"])[:2000]
+        for step in result.get("steps") or []:
+            if step.get("status") not in {"failed", "error"}:
+                continue
+            if step.get("error"):
+                return str(step["error"])[:2000]
+            if step.get("expected") is not None or step.get("actual") is not None:
+                expected = json.dumps(step.get("expected"), ensure_ascii=False)[:400]
+                actual = json.dumps(step.get("actual"), ensure_ascii=False)[:400]
+                return f"步骤「{step.get('name')}」期望 {expected}，实际 {actual}"[:2000]
+            return f"步骤「{step.get('name')}」未通过。"[:2000]
+        for check in result.get("assertions") or []:
+            if not check.get("passed"):
+                return f"断言 {check.get('type')} 期望 {check.get('expected')}，实际 {check.get('actual')}"[:2000]
+        return "执行未通过，请查看执行报告中的步骤明细。"
+
+    def file_run_defects(self, project: dict, run_id: int, results: list[dict], metadata: dict) -> int:
+        """执行失败后按出错环节归类，自动录入缺陷管理并附上执行截图。"""
+        project_id = project["id"]
+        releases = self.db.list_coverage_releases(project_id)
+        if not releases:
+            return 0
+        failures = [item for item in results if item.get("status") in {"failed", "error"}][:10]
+        if not failures:
+            return 0
+        release = max(releases, key=_release_sort_key)
+        domain = str(metadata.get("domain") or "api")
+        known_cases = project_cases(self.db, project_id)
+        with self.lock:
+            catalog = self.db.get_coverage_catalog(project_id, release)
+            rows = list(catalog.get("defects", []))
+            existing = {row.get("id") for row in rows}
+            pending = [(index, result) for index, result in enumerate(failures, 1)
+                       if f"AUTO-{run_id}-{index}" not in existing]
+            if not pending:
+                return 0
+            shots = self._run_screenshots(project_id, run_id, 2)
+            for index, result in pending:
+                kind = self._defect_kind(domain, result)
+                name = str(result.get("name") or "未命名用例")[:160]
+                reference = f"api:{result['case_id']}" if result.get("case_id") else ""
+                rows.append({
+                    "id": f"AUTO-{run_id}-{index}",
+                    "title": f"[{kind}] {name} 执行失败"[:200],
+                    "owner": "",
+                    "kind": kind,
+                    "cases": [reference] if reference in known_cases else [],
+                    "description": self._defect_reason(result),
+                    "source": f"自动录入：执行 #{run_id}"[:240],
+                    "attachments": shots,
+                })
+            update_catalog(self.db, project_id, release, {"defects": rows})
+            self.db.audit(project_id, "defects_auto_filed",
+                          {"run_id": run_id, "release": release, "count": len(pending)})
+        return len(pending)
+
+    def attachment_file(self, project_id: int, identifier: str) -> Path:
+        if not _ATTACHMENT_NAME.fullmatch(identifier):
+            raise LookupError("附件不存在。")
+        file = self.attachment_dir(project_id) / identifier
+        if not file.is_file():
+            raise LookupError("附件不存在。")
+        return file
 
     def environment_variables(self, project_id: int, payload: dict) -> dict:
         name = _text(payload, "environment")
@@ -270,11 +473,23 @@ class Workspace:
             row = next((item for item in self.db.list_environments(project_id) if item["name"] == name), None)
             if not row:
                 return self._missing("运行环境")
+            action = payload.get("action")
             public, inherited_secrets = split_sensitive(json.loads(row["variables_json"] or "{}"))
             secret = row["secrets_encrypted"] or ""
-            store = SecretStore(self.db.path.parent / "config" / "master.key") if secret or payload.get("action") == "save" else None
+            store = SecretStore(self.db.path.parent / "config" / "master.key") if secret or action in {"save", "delete"} else None
             private = {**inherited_secrets, **(store.decrypt_dict(secret) if secret else {})}
-            if payload.get("action") == "save":
+            if action == "delete":
+                key = _text(payload, "key")
+                if key in {"TEST_USERNAME", "TEST_PASSWORD"}:
+                    raise ValueError("请在账号池中维护测试账号。")
+                if key not in public and key not in private:
+                    raise ValueError("环境变量不存在，可能已被删除。")
+                public.pop(key, None)
+                private.pop(key, None)
+                self.db.save_environment(project_id, name, row["base_url"], json.loads(row["headers_json"] or "{}"),
+                                         public, store.encrypt_dict(private) if private else "")
+                self.db.audit(project_id, "environment_variable_deleted", {"environment": name, "key": key})
+            elif action == "save":
                 key = _text(payload, "key")
                 value = payload.get("value")
                 if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,79}", key) or not isinstance(value, str) or len(value) > 4096:
@@ -288,6 +503,7 @@ class Workspace:
                     public[key] = value
                 self.db.save_environment(project_id, name, row["base_url"], json.loads(row["headers_json"] or "{}"),
                                          public, store.encrypt_dict(private) if private else "")
+            self._auth_clients.pop((project_id, name), None)
             return {"variables": [{"key": key, "secret": key in private, "value": None if key in private else redact(public[key])}
                                   for key in sorted(public.keys() | private.keys()) if key not in {"TEST_USERNAME", "TEST_PASSWORD"}]}
 
@@ -302,7 +518,13 @@ class Workspace:
             if not self.authorized(project_id, name):
                 raise ValueError("请先确认当前环境为授权测试环境。")
             runtime = load_environment(self.db, project_id, name, include_ui=True)
-        return name, runtime, AuthenticatedClient(runtime["base_url"], runtime["headers"], runtime["variables"], self.db.list_endpoints(project_id))
+            key = (project_id, name)
+            client = self._auth_clients.get(key)
+            if client is None:
+                client = AuthenticatedClient(runtime["base_url"], runtime["headers"], runtime["variables"],
+                                             self.db.list_endpoints(project_id))
+                self._auth_clients[key] = client
+        return name, runtime, client
 
     def endpoint(self, project_id: int, endpoint_id: int) -> dict:
         return next((item for item in self.db.list_endpoints(project_id) if item["id"] == endpoint_id), None) or self._missing("接口")
@@ -609,6 +831,8 @@ class Workspace:
     def begin_scenario(self, project: dict, payload: dict) -> dict:
         environment, runtime, client = self.runtime(project["id"], payload)
         execute, total, case, domain = self.prepare_scenario(project["id"], payload, runtime, client)
+        # 只有视觉/无障碍专项检查才带 report_kind；其余交给 domain 归类，
+        # 纯 UI 用例落 UI 自动化报告，只有多类型步骤（domain=mixed）才是全链路混编报告。
         return self.start_task(project, environment, case["name"], total, payload, execute,
                                kind="scenario", scenario_id=case["id"], domain=domain,
                                report_kind=case.get("report_kind"))
@@ -620,10 +844,21 @@ class Workspace:
         case = self.db.get_scenario_case(project_id, case_id) or self._missing("混编用例")
         steps = self.resolve_web_elements(project_id, json.loads(case["steps_json"]))
         domain = scenario_domain(steps)
-        if any(step.get("kind") == "ui" for step in steps) and not runtime["ui_base_url"]:
-            raise ValueError("请为当前环境配置 UI 客户端地址。")
-        if any(step.get("kind") in {"api", "performance"} for step in steps) and not runtime["base_url"]:
-            raise ValueError("请为当前环境配置 API 测试地址。")
+        # 用例级地址优先，未填写时沿用运行环境（向后兼容）。
+        if case.get("api_base_url"):
+            runtime = {**runtime, "base_url": case["api_base_url"]}
+        if case.get("ui_base_url"):
+            runtime = {**runtime, "ui_base_url": case["ui_base_url"]}
+        for index, step in enumerate(steps, 1):
+            if step["kind"] == "ui" and step.get("action") == "fill":
+                value = str(step.get("value", ""))
+                if any("${" + name + "}" in value and not runtime["variables"].get(name)
+                       for name in ("TEST_USERNAME", "TEST_PASSWORD")):
+                    raise ValueError(f"第 {index} 步引用了测试账号，请先在运行环境填写相应信息。")
+        if any(step.get("kind") == "ui" for step in steps) and not runtime.get("ui_base_url"):
+            raise ValueError("请为用例或当前环境配置 UI 客户端地址。")
+        if any(step.get("kind") in {"api", "performance"} for step in steps) and not runtime.get("base_url"):
+            raise ValueError("请为用例或当前环境配置 API 测试地址。")
         replay_mode = payload.get("replay_mode", "background")
         if replay_mode not in ("background", "visible", "ego"):
             raise ValueError("请选择可见窗口、后台运行或 ego lite 浏览器。")
@@ -645,13 +880,13 @@ class Workspace:
             raise ValueError("故障注入需要纯 UI 用例。")
         if validate_steps(steps, self.verify_request) and payload.get("allow_write") is not True:
             raise ValueError("请确认混编用例可能修改测试数据。")
-        for index, step in enumerate(steps, 1):
-            if step["kind"] == "ui" and step.get("action") == "fill":
-                value = str(step.get("value", ""))
-                if any("${" + name + "}" in value and not runtime["variables"].get(name)
-                       for name in ("TEST_USERNAME", "TEST_PASSWORD")):
-                    raise ValueError(f"第 {index} 步引用了测试账号，请先在运行环境填写相应信息。")
         targets = browser_targets(payload.get("browser_targets"))
+        matrix_ego = any(target["browser"] == "ego lite" for target in targets)
+        if matrix_ego:
+            if any(step.get("action") in {"visual", "accessibility"} for step in steps):
+                raise ValueError("视觉回归和无障碍检查请选择 Playwright 回放。")
+            if payload.get("capture_baselines") is True or payload.get("record_failure_video") is True:
+                raise ValueError("ego lite 不支持视觉基线与失败录像。")
         if ego and any(target["browser"] != "chromium" for target in targets):
             raise ValueError("ego lite 回放使用 Chromium。")
         if not any(step["kind"] == "ui" for step in steps):
@@ -662,10 +897,16 @@ class Workspace:
         database = None
         if any(step["kind"] == "sql" for step in steps):
             target = payload.get("database_id")
-            connection = next((row for row in self.scenario_databases(project_id) if row["id"] == target), None)
+            connection = next((row for row in self.scenario_databases(project_id, sqlite_only=False)
+                               if row["id"] == target), None)
             if type(target) is not int or not connection:
-                raise ValueError("请选择当前项目已登记的 SQLite 测试库。")
-            database = SqliteTestDatabase(connection["target_path"])
+                raise ValueError("请选择当前项目已登记的测试库。")
+            settings = json.loads(connection.get("config_json") or "{}")
+            if connection.get("secrets_encrypted"):
+                store = SecretStore(self.db.path.parent / "config" / "master.key")
+                settings.update(store.decrypt_dict(connection["secrets_encrypted"]))
+            database = create_database_adapter(connection.get("backend", "sqlite"), connection["target_path"],
+                                               bool(connection["read_only"]), settings)
 
         data_count = 1 + max((len(step.get("data_variants") or []) for step in steps if step.get("action") == "fill"), default=0)
         if capture_baselines:
@@ -695,8 +936,12 @@ class Workspace:
                              / target["browser"] / f"{target['width']}x{target['height']}")
                 progress_total = len(combinations) * len(steps)
                 artifact_prefix = artifact_group + (f"target-{index}-" if len(combinations) > 1 else "")
-                if ego:
-                    result = run_ego_scenario(name, run_steps, runtime, task, directory, executable=ego, target=target,
+                target_ego = target["browser"] == "ego lite"
+                if ego or target_ego:
+                    executable = ego or ego_executable()
+                    if executable is None:
+                        raise ValueError("未找到 ego-browser，请在本机安装 ego lite 并重开 TestPilot。")
+                    result = run_ego_scenario(name, run_steps, runtime, task, directory, executable=executable, target=target,
                                               progress_offset=offset, progress_total=progress_total,
                                               artifact_prefix=artifact_prefix, keep_page=index == len(combinations))
                 else:
@@ -826,23 +1071,29 @@ class Workspace:
         return self.start_task(project, environment, suite["name"], total, payload, execute,
                                kind="suite", domain="suite", suite_id=suite_id)
 
-    def scenario_databases(self, project_id: int) -> list[dict]:
-        return [row for row in self.db.list_db_connections(project_id) if row.get("backend", "sqlite") == "sqlite"]
+    def scenario_databases(self, project_id: int, *, sqlite_only: bool = True) -> list[dict]:
+        rows = self.db.list_db_connections(project_id)
+        if sqlite_only:
+            return [row for row in rows if row.get("backend", "sqlite") == "sqlite"]
+        return rows
 
     def scenario_action(self, project_id: int, case_id: int | None, payload: dict | None) -> dict:
         if payload is None:
             if case_id is None:
                 return {"cases": self.db.list_scenario_cases(project_id),
-                        "databases": [{key: row[key] for key in ("id", "name")}
-                                      for row in self.scenario_databases(project_id)]}
+                        "databases": [{key: row[key] for key in ("id", "name", "backend")}
+                                      for row in self.scenario_databases(project_id, sqlite_only=False)]}
             case = self.db.get_scenario_case(project_id, case_id) or self._missing("混编用例")
-            return {"id": case_id, "name": case["name"], "steps": json.loads(case["steps_json"])}
+            return {"id": case_id, "name": case["name"], "steps": json.loads(case["steps_json"]),
+                    "api_base_url": case.get("api_base_url", ""), "ui_base_url": case.get("ui_base_url", "")}
         name = _text(payload, "name")
         if len(name) > 120:
             raise ValueError("混编用例名称须为 1–120 字。")
         steps = payload.get("steps")
         validate_steps(self.resolve_web_elements(project_id, steps), self.verify_request)
-        return {"id": self.db.save_scenario_case(project_id, name, steps, case_id)}
+        api_url = _case_address(payload, "api_base_url")
+        ui_url = _case_address(payload, "ui_base_url")
+        return {"id": self.db.save_scenario_case(project_id, name, steps, case_id, api_url, ui_url)}
 
     def domain_cases(self, project_id: int, domain: str, case_id: int | None, payload: dict | None, delete=False) -> dict:
         case = None
@@ -932,6 +1183,7 @@ class Workspace:
     def run(self, run_id, project, environment, execute, task, metadata):
         summary = {}
         status = "failed"
+        results = []
         try:
             def persist(result):
                 self.db.save_result(run_id, result.get("case_id"), redact(result))
@@ -963,6 +1215,10 @@ class Workspace:
                 with self.lock:
                     self.jobs.pop(run_id, None)
                     self.probe_jobs.discard(run_id)
+        try:
+            self.file_run_defects(project, run_id, results, metadata)
+        except Exception:
+            logging.exception("自动录入缺陷失败")
         if metadata["domain"] not in {"fault", "reliability"}:
             notify_project(self.db, project["id"], project["name"], summary)
 
@@ -1360,21 +1616,31 @@ class Workspace:
             name = _text(payload, "name")
             if len(name) > 120:
                 raise ValueError("数据库名称最多 120 字。")
-            path = Path(_text(payload, "path")).expanduser().resolve()
-            if path == self.db.path.resolve() or not path.is_file():
-                raise ValueError("请选择独立的 SQLite 测试数据库文件。")
             if any(row["name"] == name for row in self.db.list_db_connections(project_id)):
                 raise ValueError("项目已有同名数据库，请使用不同名称。")
             try:
-                with closing(SqliteTestDatabase(str(path)).connect()) as connection:
-                    connection.execute("PRAGMA schema_version").fetchone()
-            except (OSError, sqlite3.Error):
-                raise ValueError("文件不是可读的 SQLite 数据库。") from None
-            return {"id": self.db.save_db_connection(project_id, name, str(path), read_only=True)}
+                backend, target, config, secrets = validate_connection(payload, db_file=self.db.path)
+            except WorkflowError as exc:
+                raise ValueError(str(exc)) from None
+            encrypted = ""
+            if secrets:
+                store = SecretStore(self.db.path.parent / "config" / "master.key")
+                encrypted = store.encrypt_dict(secrets)
+            return {"id": self.db.save_db_connection(project_id, name, target, read_only=True,
+                                                     config=config, secrets_encrypted=encrypted, backend=backend)}
         if match := re.fullmatch(r"(web|erp|industrial|performance)-cases(?:/(\d+)(?:/(delete))?)?", route):
             if match[3] and payload is None:
                 return self._missing("操作")
             return self.domain_cases(project_id, match[1], int(match[2]) if match[2] else None, payload, bool(match[3]))
+        if route == "coverage/defects/backfill" and payload is not None:
+            created = 0
+            for row in self.db.list_runs(project_id):
+                if row["status"] == "running":
+                    continue
+                summary = json.loads(row.get("summary_json") or "{}")
+                created += self.file_run_defects(project, row["id"], self.run_results(row["id"]), summary)
+            self.db.audit(project_id, "defects_backfilled", {"created": created})
+            return {"created": created}
         if route == "coverage/requirements/document" and payload is not None:
             return _requirement_document(payload)
         if payload is not None and (match := re.fullmatch(r"coverage/(requirements|defects)/(entry|delete)", route)):
@@ -1475,6 +1741,100 @@ class Workspace:
         if payload is None and (case := re.fullmatch(r"cases/(\d+)", route)):
             row = next((item for item in self.db.list_test_cases(project_id) if item["id"] == int(case[1])), None)
             return {"case": redact(json.loads(row["definition_json"]))} if row else self._missing("用例")
+        if route == "test-modules" and payload is None:
+            """测试数据模块取自接口目录与 UI 工作台的真实模块，不再由用户随意编造。"""
+            api_modules = sorted({str(row["module"]).strip() for row in self.db.list_endpoints(project_id)
+                                  if row.get("module") and str(row["module"]).strip()})
+            ui_modules: list[str] = []
+            with self.db.connect() as connection:
+                keys = [row[0] for row in connection.execute(
+                    "SELECT ui_key FROM ui_automation_projects WHERE project_id=?", (project_id,))]
+            if keys:
+                state = UIAutomationStore(self.db).load()
+                ui_modules = sorted({str(item.get("name")).strip() for item in state.get("modules", [])
+                                     if isinstance(item, dict) and item.get("project") in keys and str(item.get("name") or "").strip()})
+            modules = [{"name": name, "source": "接口"} for name in api_modules]
+            modules.extend({"name": name, "source": "UI"} for name in ui_modules if name not in api_modules)
+            return {"api": api_modules, "ui": ui_modules, "modules": modules}
+        if route == "data-templates":
+            if payload is None:
+                return {"templates": [template_summary(item) for item in list_data_templates(self.db, project_id)]}
+            action = payload.get("action")
+            if action == "open":
+                name = _text(payload, "name")
+                template = next((item for item in list_data_templates(self.db, project_id) if item["name"] == name), None)
+                if template is None:
+                    raise ValueError("数据集不存在，可能已被删除。")
+                return {"template": redact(template)}
+            if action == "delete":
+                if payload.get("confirmed") is not True:
+                    raise ValueError("请确认删除该数据集。")
+                name = _text(payload, "name")
+                with self.lock:
+                    remaining = delete_data_template(self.db, project_id, name)
+                    self.db.audit(project_id, "data_template_deleted", {"name": name})
+                return {"templates": [template_summary(item) for item in remaining]}
+            if action == "save":
+                name = _text(payload, "name")
+                if len(name) > 120:
+                    raise ValueError("数据集名称最多 120 字。")
+                module = payload.get("module", "")
+                if not isinstance(module, str) or len(module.strip()) > 40:
+                    raise ValueError("所属模块须为不超过 40 字的文本。")
+                rows = payload.get("rows")
+                if not isinstance(rows, list) or not rows:
+                    raise ValueError("数据行须为非空数组。")
+                if len(rows) > 500:
+                    raise ValueError("单个数据集最多 500 行。")
+                normalized = []
+                for row in rows:
+                    if not isinstance(row, dict):
+                        raise ValueError("每一行数据都必须是 JSON 对象。")
+                    identifier = row.get("data_id")
+                    normalized.append({**row, "data_id": identifier.strip()
+                                       if isinstance(identifier, str) and identifier.strip() else uuid4().hex})
+                rows = normalized
+                template = {"name": name, "module": module.strip(), "rows": rows,
+                            "preset": str(payload.get("preset", ""))[:20], "seed": str(payload.get("seed", ""))[:80],
+                            "lookups": payload.get("lookups") if isinstance(payload.get("lookups"), list) else []}
+                with self.lock:
+                    remaining = save_data_template(self.db, project_id, template, create=payload.get("create") is True)
+                    self.db.audit(project_id, "data_template_saved", {"name": name, "rows": len(rows)})
+                return {"templates": [template_summary(item) for item in remaining]}
+            if action == "rename-module":
+                source = payload.get("from", "")
+                target = _text(payload, "to")
+                if not isinstance(source, str):
+                    raise ValueError("原模块名称无效。")
+                if len(target) > 40:
+                    raise ValueError("模块名称最多 40 字。")
+                with self.lock:
+                    templates = list_data_templates(self.db, project_id)
+                    if not any((item.get("module") or "") == source for item in templates):
+                        raise ValueError("该模块下没有数据集。")
+                    if target != source and any((item.get("module") or "") == target for item in templates):
+                        raise ValueError("已有同名模块，请换一个名称。")
+                    updated = [{**item, "module": target} if (item.get("module") or "") == source else item
+                               for item in templates]
+                    save_data_templates(self.db, project_id, updated)
+                    self.db.audit(project_id, "data_module_renamed", {"from": source, "to": target})
+                return {"templates": [template_summary(item) for item in list_data_templates(self.db, project_id)]}
+            if action == "delete-module":
+                if payload.get("confirmed") is not True:
+                    raise ValueError("请确认删除该模块。")
+                source = payload.get("module", "")
+                if not isinstance(source, str):
+                    raise ValueError("模块名称无效。")
+                with self.lock:
+                    templates = list_data_templates(self.db, project_id)
+                    remaining = [item for item in templates if (item.get("module") or "") != source]
+                    if len(remaining) == len(templates):
+                        raise ValueError("该模块下没有数据集。")
+                    save_data_templates(self.db, project_id, remaining)
+                    self.db.audit(project_id, "data_module_deleted",
+                                  {"module": source, "removed": len(templates) - len(remaining)})
+                return {"templates": [template_summary(item) for item in remaining]}
+            raise ValueError("不支持的数据集操作。")
         if route == "templates":
             if payload is not None:
                 save_data_templates(self.db, project_id, payload.get("templates"))
@@ -1555,10 +1915,14 @@ class Workspace:
                 raise ValueError("文档中没有可导入的接口。")
             self.db.save_document(project_id, name, document, check_completeness(document))
             return {"imported": len(document.endpoints)}
+        if route == "attachments" and payload is not None:
+            return self.save_attachment(project_id, payload)
         if route == "environment/accounts" and payload is not None:
             return self.save_environment(project_id, payload, accounts_only=True)
         if route == "environment/variables" and payload is not None:
             return self.environment_variables(project_id, payload)
+        if route == "environment" and payload.get("action") == "delete":
+            return self.delete_environment(project_id, payload)
         if route == "environment":
             return self.save_environment(project_id, payload)
         if route == "cases/confirm":
@@ -1681,13 +2045,14 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if self.command == "POST" and (feedback := re.fullmatch(r"/api/ci/projects/([1-9]\d*)/feedback", path)):
                 project_id = int(feedback[1])
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if 0 < length <= 8192 else b""
                 if not ci_feedback.authorized(self.workspace.db, project_id, self.headers.get("Authorization", "")):
                     self.reply(HTTPStatus.UNAUTHORIZED, {"error": "CI 令牌无效。"})
                     return
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= 8192 or self.headers.get("Content-Type") != "application/json":
+                if not body or self.headers.get("Content-Type") != "application/json":
                     raise ValueError("CI 结果格式无效。")
-                data = _object(json.loads(self.rfile.read(length)), "CI 结果")
+                data = _object(json.loads(body), "CI 结果")
                 project = self.workspace.project(project_id)
                 feedback_state = ci_feedback.accept(self.workspace.db, project_id, data)
                 if feedback_state["new"]:
@@ -1697,22 +2062,25 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if path == "/api/system/restore" and self.command == "POST":
                 action = self.headers.get("X-TestPilot-Backup-Action")
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if 0 < length <= MAX_ARCHIVE else b""
                 if (self.headers.get("X-TestPilot-Request") != "1"
                         or self.headers.get("Content-Type") != "application/zip" or action not in ("preview", "restore")):
                     raise ValueError("备份恢复请求格式无效。")
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= MAX_ARCHIVE:
+                if not body:
                     raise ValueError("备份必须为不超过 64 MB 的 ZIP 文件。")
-                self.reply(HTTPStatus.OK, recover_backup(self.workspace.db, self.rfile.read(length), action == "restore"))
+                self.reply(HTTPStatus.OK, recover_backup(self.workspace.db, body, action == "restore"))
                 return
             if self.command == "POST":
-                if not path.startswith("/api/") or self.headers.get("Content-Type") != "application/json" or self.headers.get("X-TestPilot-Request") != "1":
+                length = int(self.headers.get("Content-Length", "0"))
+                body = self.rfile.read(length) if 0 < length <= _SIZE_LIMIT else b""
+                if (not path.startswith("/api/") or self.headers.get("Content-Type") != "application/json"
+                        or self.headers.get("X-TestPilot-Request") != "1"):
                     self.reply(HTTPStatus.FORBIDDEN, {"error": "请求来源或格式无效。"})
                     return
-                length = int(self.headers.get("Content-Length", "0"))
-                if not 0 < length <= _SIZE_LIMIT:
+                if not body:
                     raise ValueError("请求为空或超过 10 MB。")
-                payload = _object(json.loads(self.rfile.read(length)), "请求")
+                payload = _object(json.loads(body), "请求")
             if path == "/api/projects":
                 if payload is not None:
                     result = self.workspace.create_project(payload)
@@ -1745,6 +2113,13 @@ class Handler(BaseHTTPRequestHandler):
                     inline = urlsplit(self.path).query == "preview=1" and content_type == "image/png"
                     with file.open("rb") as stream:
                         self.write_headers(HTTPStatus.OK, content_type, file.stat().st_size, None if inline else artifact[2])
+                        copyfileobj(stream, self.wfile)
+                    return
+                if payload is None and (attachment := re.fullmatch(r"attachments/([0-9a-f]{32}\.(?:png|jpg|gif|webp))", match[2] or "")):
+                    file = self.workspace.attachment_file(int(match[1]), attachment[1])
+                    with file.open("rb") as stream:
+                        self.write_headers(HTTPStatus.OK, mimetypes.guess_type(file.name)[0] or "application/octet-stream",
+                                           file.stat().st_size, None)
                         copyfileobj(stream, self.wfile)
                     return
                 if payload is None and (junit := re.fullmatch(r"tasks/(\d+)/junit", match[2] or "")):
@@ -1791,14 +2166,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def receive_traces(self):
         token = os.environ.get("TESTPILOT_TRACE_TOKEN", "")
+        length = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(length) if 0 < length <= 256 * 1024 else b""
         if len(token) < 32 or not compare_digest(self.headers.get("Authorization", "").encode(), f"Bearer {token}".encode()):
             self.reply(HTTPStatus.UNAUTHORIZED, {"code": 16, "message": "Trace 接收未启用或令牌无效。"})
             return
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 256 * 1024 or self.headers.get_content_type() != "application/json":
+            if not body or self.headers.get_content_type() != "application/json":
                 raise ValueError("Trace 接收仅支持不超过 256 KB 的 OTLP HTTP/JSON。")
-            payload = _object(json.loads(self.rfile.read(length)), "Trace 数据")
+            payload = _object(json.loads(body), "Trace 数据")
             spans = [(trace_id, event.to_dict()) for trace_id, event in read_otlp_spans(payload)]
         except (ValueError, RecursionError) as exc:
             self.reply(HTTPStatus.BAD_REQUEST, {"code": 3, "message": str(exc)})

@@ -58,11 +58,13 @@ export function ValidationWorkspace({ projectId, view }: { projectId: number; vi
       setFindings(response.findings); setFinding(undefined); setImporting(false); setFile(undefined); setMessage('已导入 ' + response.imported + ' 条发现。')
     })}>
       <Notice text={error} error />
-      <div className="panel-heading"><h3>ZAP JSON</h3>
-        <button className="button primary" disabled={busy || !file || !version.trim()}>导入 ZAP JSON</button></div>
       <div className="editor-content domain-inline">
         <label className="field">被测版本<input required maxLength={120} value={version} onChange={event => setVersion(event.target.value)} /></label>
         <label className="field">已有报告<input type="file" accept=".json,application/json" required onChange={event => setFile(event.target.files?.[0])} /></label>
+      </div>
+      <div className="modal-form-footer">
+        <button type="button" className="button secondary" disabled={busy} onClick={() => { setImporting(false); setError('') }}>取消</button>
+        <button className="button primary" disabled={busy || !file || !version.trim()}>导入 ZAP JSON</button>
       </div>
     </form></Modal>}
     {!importing && !finding && <Notice text={error} error />}<Notice text={message} />
@@ -84,18 +86,29 @@ export function ValidationWorkspace({ projectId, view }: { projectId: number; vi
         id: finding.id, owner: finding.owner, reason: finding.reason, state: finding.state })
       setFindings(data.findings); setFinding(undefined); setMessage('已保存处理状态。')
     })}>
-      <div className="panel-heading"><h3>{finding.title}</h3><div className="actions">
-        <button type="button" className="button secondary" onClick={() => setFinding(undefined)}>取消</button>
-        <button className="button primary" disabled={busy}>保存处理状态</button></div></div>
       <Notice text={error} error /><div className="editor-content domain-inline">
         <label className="field">负责人<input value={finding.owner} onChange={event => setFinding({ ...finding, owner: event.target.value })} /></label>
         <label className="field">处理状态<select value={finding.state} onChange={event => setFinding({ ...finding, state: event.target.value })}>
           {Object.entries(states).map(([key, label]) => <option value={key} key={key}>{label}</option>)}</select></label>
         <label className="field">理由<input required={finding.state === 'accepted'} value={finding.reason} onChange={event => setFinding({ ...finding, reason: event.target.value })} /></label>
       </div>
+      <div className="modal-form-footer">
+        <button type="button" className="button secondary" disabled={busy} onClick={() => setFinding(undefined)}>取消</button>
+        <button className="button primary" disabled={busy}>保存处理状态</button>
+      </div>
     </form></Modal>}
   </div>
 
+  const ruleActions = <>
+    {view === 'contract' && <button type="button" className="button secondary" disabled={busy || !samples.trim() || (!preset && !schema.trim())}
+      onClick={event => void perform(event, async () => {
+        const { samples: cases } = await api<{ samples: unknown[] }>(root + '/contract-check',
+          { action: 'boundaries', ...(preset ? { preset } : { schema: JSON.parse(schema) }), samples: JSON.parse(samples) })
+        setSamples(JSON.stringify(cases, null, 2)); setResults(undefined)
+        setMessage('已用首条样本生成 ' + cases.length + ' 条离线边界样本。')
+      })}>生成边界样本</button>}
+    <button className="button primary" disabled={busy}>{view === 'extensions' ? '登记规则' : '校验样本'}</button>
+  </>
   const ruleEditor = <form className="panel asset-editor" onSubmit={event => void perform(event, async () => {
       if (view === 'extensions') {
         await api(root + '/contract-check', { action: 'register', id: ruleId, name: ruleName, schema: JSON.parse(schema) })
@@ -107,16 +120,8 @@ export function ValidationWorkspace({ projectId, view }: { projectId: number; vi
           { ...(preset ? { preset } : { schema: JSON.parse(schema) }), samples: JSON.parse(samples) }))
       }
     })}>
-      <div className="panel-heading"><h3>{view === 'extensions' ? '项目校验规则' : '离线契约校验'}</h3>
-        <div className="actions">
-          {view === 'contract' && <button type="button" className="button secondary" disabled={busy || !samples.trim() || (!preset && !schema.trim())}
-            onClick={event => void perform(event, async () => {
-              const { samples: cases } = await api<{ samples: unknown[] }>(root + '/contract-check',
-                { action: 'boundaries', ...(preset ? { preset } : { schema: JSON.parse(schema) }), samples: JSON.parse(samples) })
-              setSamples(JSON.stringify(cases, null, 2)); setResults(undefined)
-              setMessage('已用首条样本生成 ' + cases.length + ' 条离线边界样本。')
-            })}>生成边界样本</button>}
-          <button className="button primary" disabled={busy}>{view === 'extensions' ? '登记规则' : '校验样本'}</button></div></div>
+      {!addingRule && <div className="panel-heading"><h3>{view === 'extensions' ? '项目校验规则' : '离线契约校验'}</h3>
+        <div className="actions">{ruleActions}</div></div>}
       <Notice text={error} error /><Notice text={message} />
       <div className="editor-content">
         {view === 'extensions' ? <div className="domain-inline">
@@ -131,6 +136,7 @@ export function ValidationWorkspace({ projectId, view }: { projectId: number; vi
             onChange={event => { setSamples(event.target.value); setResults(undefined) }} /></label>}
         </div>
       </div>
+      {addingRule && <div className="modal-form-footer">{ruleActions}</div>}
     </form>
   return <div className="request-content">
     {view === 'contract' ? ruleEditor : <section className="panel">

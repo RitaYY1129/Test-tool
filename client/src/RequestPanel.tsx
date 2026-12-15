@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type ReactNode } from 'react'
 import { api, errorMessage, pretty, writesData, type Assertion, type Draft, type Endpoint, type Environment, type JsonObject, type Request, type Response } from './api'
 import { Modal } from './Modal'
 import { Checks, Icon, JsonInput, JsonView, Method, Notice } from './components'
+import { VariableDrawer } from './VariableDrawer'
 
 type RequestTab = 'parameters' | 'headers' | 'body' | 'assertions'
 type ResponseTab = 'body' | 'headers' | 'assertions'
@@ -22,15 +23,17 @@ function endpointGroup(item: Endpoint) {
   return segments.length > 1 && !segments[0].startsWith('{') ? '/' + segments[0] : '未分组'
 }
 
-export function RequestPanel({ projectId, endpoints, environment, templates, initialEndpoint, importAction }: {
+export function RequestPanel({ projectId, endpoints, environment, templates, initialEndpoint, importAction, refresh }: {
   projectId: number
   endpoints: Endpoint[]
   environment?: Environment
   templates: string[]
   initialEndpoint?: number
   importAction: ReactNode
+  refresh: () => Promise<void>
 }) {
   const [endpointId, setEndpointId] = useState(initialEndpoint)
+  const [variablesOpen, setVariablesOpen] = useState(false)
   const [search, setSearch] = useState('')
   const [expanded, setExpanded] = useState(new Map<string, boolean>())
   const [searchExpanded, setSearchExpanded] = useState(new Map<string, boolean>())
@@ -60,9 +63,11 @@ export function RequestPanel({ projectId, endpoints, environment, templates, ini
         }} />
       </label> : <div className="directory-intro">
         <span className="directory-intro-icon" aria-hidden="true"><Icon name="folder" size={24} /></span>
-        <div><h4>还没有接口</h4><p>导入 OpenAPI 的 JSON 或 YAML 文件，按模块查看和调试接口。</p></div>
+        <div><h3>还没有接口</h3><p>导入 OpenAPI 的 JSON 或 YAML 文件，按模块查看和调试接口。</p></div>
       </div>}
-      <div className="directory-import">{importAction}</div>
+      <div className="directory-import">{importAction}
+        <button type="button" className="button secondary" onClick={() => setVariablesOpen(true)}>环境变量</button>
+      </div>
     </header>
     {filtered.length ? <ul className="endpoint-tree" aria-label="接口模块">{filtered.map(([name, group], index) => {
       const open = query ? searchExpanded.get(name) ?? true : expanded.get(name) ?? (endpoint ? endpointGroup(endpoint) === name : index === 0)
@@ -92,16 +97,20 @@ export function RequestPanel({ projectId, endpoints, environment, templates, ini
       </div>}
     </section>
     {endpoint && <RequestEditor key={endpoint.id} projectId={projectId} route={'/projects/' + projectId + '/endpoints/' + endpoint.id}
-      endpoint={endpoint} environment={environment} templates={templates} back={() => setEndpointId(undefined)} />}
+      endpoint={endpoint} environment={environment} templates={templates} refresh={refresh}
+      back={() => setEndpointId(undefined)} />}
+    {variablesOpen && <VariableDrawer projectId={projectId} environment={environment} used={[]}
+      close={() => setVariablesOpen(false)} />}
   </div>
 }
 
-function RequestEditor({ projectId, route, endpoint, environment, templates, back }: {
+function RequestEditor({ projectId, route, endpoint, environment, templates, refresh, back }: {
   projectId: number
   route: string
   endpoint: Endpoint
   environment?: Environment
   templates: string[]
+  refresh: () => Promise<void>
   back: () => void
 }) {
   const [request, setRequest] = useState<Request>()
@@ -122,9 +131,9 @@ function RequestEditor({ projectId, route, endpoint, environment, templates, bac
   const [selected, setSelected] = useState<Set<number>>(new Set())
   const [status, setStatus] = useState({ text: '', error: false })
   const [savedId, setSavedId] = useState<number>()
+  const [variablesOpen, setVariablesOpen] = useState(false)
   const [draftName, setDraftName] = useState<string>()
   const [busy, setBusy] = useState('')
-  const [autoAuth, setAutoAuth] = useState(true)
   const [bodyKeys, setBodyKeys] = useState<string[]>([])
   const loadedRoute = useRef<string | undefined>(undefined)
   const responseBody = response?.body
@@ -187,6 +196,18 @@ function RequestEditor({ projectId, route, endpoint, environment, templates, bac
     finally { setBusy('') }
   }
 
+  async function authorize() {
+    if (!environment?.name || !environment.base_url) return
+    void perform('authorize', async () => {
+      await api('/projects/' + projectId + '/environment', {
+        name: environment.name, base_url: environment.base_url, ui_base_url: environment.ui_base_url ?? '',
+        authorized: true,
+      })
+      await refresh()
+      setStatus({ text: '已确认该测试环境，系统会自动完成登录与鉴权，直接发送请求即可。', error: false })
+    })
+  }
+
   function send() {
     if (!environment?.authorized || !environment.base_url || busy) return
     try {
@@ -197,7 +218,7 @@ function RequestEditor({ projectId, route, endpoint, environment, templates, bac
         return
       }
       const submission = { environment: environment.name, request, assertions: assertions(),
-        auth_mode: autoAuth ? 'auto' : 'manual', allow_write: writesData(endpoint.method) }
+        auth_mode: 'auto', allow_write: writesData(endpoint.method) }
       void perform('send', async () => {
         setResponse(undefined)
         const result = await api<Response>(route + '/send', submission)
@@ -263,6 +284,9 @@ function RequestEditor({ projectId, route, endpoint, environment, templates, bac
     setResponse(undefined)
   }
 
+  const referencedVariables = [...new Set([query, headers, body, pathValues].join(' ')
+    .match(/\$\{[A-Za-z_][A-Za-z0-9_]*\}/g) ?? [])].map(item => item.slice(2, -1))
+  const websocketOnly = endpoint.websocket === true
   return <div className="request-content">
     {draftName !== undefined && <Modal title="保存为接口用例" busy={!!busy} close={() => setDraftName(undefined)}>
       <form className="environment-form" onSubmit={event => {
@@ -276,28 +300,45 @@ function RequestEditor({ projectId, route, endpoint, environment, templates, bac
       </form>
     </Modal>}
     <section className="panel request-console-pane">
-      <div className="request-console-header" aria-label="接口调试操作">
-      <div className="request-console-title">
-        <button type="button" className="button quiet request-back" onClick={back}><Icon name="chevron" size={14} />接口目录</button>
-        <div className="request-console-name"><span className="subtle">{endpointGroup(endpoint)}</span><h3>{endpoint.summary || endpoint.path}</h3></div>
-      </div>
-      <div className="request-console-command">
-        <div className="request-console-path"><Method value={endpoint.method} /><code className="mono">{endpoint.path}</code></div>
-        <div className="actions">{savedId && <a className="button quiet" href={'#api-case-edit?project=' + projectId + '&case=' + savedId}>打开用例编辑</a>}
-          <button className="button secondary" disabled={!request || !!busy} onClick={() => {
-            setStatus({ text: '', error: false }); setDraftName(endpoint.summary || endpoint.path)
-          }}>保存为用例</button>
-          <button className="button primary" disabled={!request || !environment?.authorized || !environment.base_url || !!busy} onClick={send}><Icon name="play" size={16} />{busy === 'send' ? '发送中…' : '发送请求'}</button>
+      <header className="request-console-header" aria-label="接口调试操作">
+        <div className="console-hero-line">
+          <button type="button" className="button quiet request-back" title="返回接口目录" onClick={back}><Icon name="chevron" size={14} />接口目录</button>
+          <div className="console-hero-title">
+            <h3>{endpoint.summary || endpoint.path}</h3>
+            <span className="console-crumb">{endpointGroup(endpoint)}</span>
+          </div>
+          <div className="console-hero-command">
+          <div className="request-console-path">
+            <Method value={endpoint.method} />
+            <code className="mono">{endpoint.path}</code>
+            <button type="button" className="button quiet console-copy" title="复制接口路径"
+              onClick={() => void navigator.clipboard.writeText(endpoint.path)}><Icon name="copy" size={13} /></button>
+          </div>
+          <div className="actions console-hero-actions">
+            {savedId && <a className="button quiet" href={'#api-case-edit?project=' + projectId + '&case=' + savedId}>打开用例编辑</a>}
+            <button type="button" className="button secondary" disabled={!request || !!busy} onClick={() => {
+              setStatus({ text: '', error: false }); setDraftName(endpoint.summary || endpoint.path)
+            }}>保存为用例</button>
+            <button type="button" className="button primary" disabled={!request || !environment?.authorized || !environment.base_url || !!busy}
+              onClick={send}><Icon name="play" size={16} />{busy === 'send' ? '发送中…' : '发送请求'}</button>
+          </div>
+          </div>
         </div>
-      </div>
-      <div className="request-environment-meta">
-        <span className="subtle">API 地址 <code>{environment?.base_url || '未配置'}</code></span>
-        <label className="checkbox-label"><input type="checkbox" checked={autoAuth} disabled={!!busy} onChange={event => setAutoAuth(event.target.checked)} />自动登录鉴权</label>
-      </div>
-      {!environment?.base_url && <Notice text="请先在运行环境中配置 API 测试地址。" />}
-      {environment?.base_url && !environment.authorized && <Notice text="请先在环境与变量中确认当前测试地址的授权。" />}
-      <Notice text={status.text} error={status.error} />
-      </div>
+        <div className="console-hero-meta">
+          <span>API 地址 <code className="mono">{environment?.base_url || '未配置'}</code></span>
+          <span className="meta-divider" aria-hidden="true">·</span>
+          <span className={'auth-state ' + (environment?.authorized ? 'is-ready' : 'is-pending')}
+            title="系统自动识别登录接口并完成鉴权，无需手工先调登录">
+            自动鉴权 {environment?.authorized ? '已启用' : '待确认'}
+          </span>
+          {!environment?.authorized && <button type="button" className="button quiet" disabled={!!busy || !environment?.base_url}
+            onClick={() => void authorize()}>确认授权</button>}
+        </div>
+        {websocketOnly && <p className="console-inline-notice"><Icon name="request" size={14} />
+          WebSocket 101 升级接口，普通 HTTP 调试会返回 400；请在「全链路混编」或 WebSocket 客户端验证。</p>}
+        {!environment?.base_url && <Notice text="请先在运行环境中配置 API 测试地址。" />}
+        <Notice text={status.text} error={status.error} />
+      </header>
         <div className="panel-heading"><h3>请求</h3><button className="button quiet" disabled={!request || !!busy} onClick={() => preview(false)}>生成试跑数据</button></div>
         <div className="console-tabs" role="group" aria-label="请求内容">
           {requestTabs.map(([key, label]) => <button key={key} type="button" aria-pressed={requestTab === key} onClick={() => setRequestTab(key)}>{label}</button>)}

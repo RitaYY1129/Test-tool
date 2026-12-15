@@ -35,7 +35,7 @@ export type TaskDetail = {
     step_progress: { finished: number; total: number } | null
   }
 }
-export type BrowserTarget = { browser: 'chromium' | 'firefox' | 'webkit'; width: number; height: number }
+export type BrowserTarget = { browser: 'chromium' | 'firefox' | 'webkit' | 'ego lite'; width: number; height: number }
 export type ReplayMode = 'background' | 'visible' | 'ego'
 
 function route(projectId: number) {

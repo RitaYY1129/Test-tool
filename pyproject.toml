@@ -23,15 +23,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-# PySide6 has no compatible wheel for Python 3.14 at the time of writing.
-# Keeping it optional allows the headless CLI/CI runner to work on 3.14.
-desktop = ["PySide6>=6.8"]
 dev = ["pytest>=8.0"]
 data = ["psycopg[binary]>=3.2,<4", "PyMySQL[rsa]>=1.1,<2"]
 ui = ["pytest-playwright>=0.7,<1", "pytest-html>=4,<5", "pytest-xdist>=3,<4", "Pillow>=11.3,<14"]
 
 [project.scripts]
-testpilot-ai = "testpilot.main:main"
 testpilot-web = "testpilot.web:main"
 testpilot-run = "testpilot.cli:main"
 testpilot-ui-run = "testpilot.engines.ui_runner:main"
@@ -45,4 +41,6 @@ where = ["src"]
 [tool.pytest.ini_options]
 pythonpath = ["src"]
 testpaths = ["tests"]
-addopts = ["--basetemp=.pytest-tmp", "-p", "no:cacheprovider"]
+# 不要固定 --basetemp：多个 pytest 进程并发时会互相清空同一临时目录，
+# 导致大批 fixture ERROR（实测 197 个）。交给 pytest 按进程分配独立目录。
+addopts = ["-p", "no:cacheprovider"]

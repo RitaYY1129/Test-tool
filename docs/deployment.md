@@ -2,7 +2,7 @@
 
 ## 运行约束
 
-桌面端用于创建项目、环境和用例；自动化执行使用无界面命令行。桌面版请使用 Python 3.12 或 3.13，因为 PySide6 当前没有 Python 3.14 可用安装包。Python 3.14 可运行无界面 CLI、定时任务和 CI/CD；项目也已移除会崩溃的旧版 `cryptography` 运行时依赖。
+桌面端（React + Electron）与浏览器工作台用于创建项目、环境和用例；自动化执行使用无界面命令行。Python 服务支持 3.12 及以上，当前已在 3.14 上验证；项目已移除会崩溃的旧版 `cryptography` 运行时依赖与旧 PySide6/Qt 桌面端。
 
 安装无界面执行器：
 
@@ -10,13 +10,18 @@
 pip install -e ".[dev]"
 ```
 
-安装桌面版：
+安装并启动桌面端：
 
 ```powershell
-py -3.13 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[desktop,dev]"
-testpilot-ai
+npm --prefix client ci
+npm --prefix client run build
+npm --prefix client run desktop
+```
+
+也可以只启动本地 Web 工作台：
+
+```powershell
+python -m testpilot.web --port 8765
 ```
 
 ## 命令行执行

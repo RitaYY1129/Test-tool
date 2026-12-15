@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { Modal } from './Modal'
 import { api, errorMessage, type Environment } from './api'
 import { AssetTable, Notice, useEditorFocus } from './components'
@@ -11,11 +11,12 @@ type Suite = Asset & { api_ids: number[]; scenario_ids: number[] }
 type Catalog = { suites: Suite[]; api_cases: Asset[]; scenarios: Asset[]; databases: Asset[] }
 const blank = { id: 0, name: '', api_ids: [], scenario_ids: [] }
 
-export function Suites({ projectId, environment, suiteId, openRun }: {
+export function Suites({ projectId, environment, suiteId, openRun, toolbar }: {
   projectId: number
   environment?: Environment
   suiteId?: number
   openRun: (id: number) => void
+  toolbar?: ReactNode
 }) {
   const path = '/projects/' + projectId + '/suites'
   const [catalog, setCatalog] = useState<Catalog>()
@@ -104,7 +105,7 @@ export function Suites({ projectId, environment, suiteId, openRun }: {
     setItem(blank); setDirty(false); setEditing(false)
     if (suiteId) location.hash = 'suites?project=' + projectId
   }
-  return <><AssetTable heading="测试套件列表" createLabel="新建套件"
+  return <><AssetTable toolbar={toolbar} heading="测试套件列表" createLabel="新建套件"
       rows={rows.map(suite => ({ id: suite.id, name: suite.name, detail: (suite.api_ids.length + suite.scenario_ids.length) + ' 条用例' }))}
       total={catalog?.suites.length ?? 0} loading={!catalog && !notice.error} busy={busy || !catalog}
       empty={catalogQuery.trim() ? '没有匹配的记录' : '当前项目暂无套件'}
@@ -114,17 +115,6 @@ export function Suites({ projectId, environment, suiteId, openRun }: {
     </AssetTable>
   {editing && <Modal title={item.id ? '编辑套件' : '新建套件'} close={() => void perform(closeEditor)} busy={busy} wide>
     <form className="panel asset-editor" onSubmit={save}>
-      <div className="panel-heading"><h3>{item.id ? item.name : '新建套件'}</h3><div className="actions">
-        <button type="button" className="button quiet" disabled={busy} onClick={() => void perform(closeEditor)}>返回列表</button>
-        {!!item.id && <button type="button" className="button quiet" disabled={busy} onClick={() => void perform(async () => {
-          if (!(await host.confirm('删除该套件？历史执行记录会保留。'))) return
-          await api(path + '/' + item.id + '/delete', { confirmed: true })
-          setItem(blank); setDirty(false); setEditing(false); setCatalog(await api<Catalog>(path))
-          setNotice({ text: '已删除测试套件。', error: false })
-        })}>删除套件</button>}
-        <button className="button secondary" disabled={busy || !catalog || !item.name.trim() || !(item.api_ids.length + item.scenario_ids.length)}>保存套件</button>
-        <button type="button" className="button primary" disabled={busy || dirty || !item.id || !environment?.authorized} onClick={run}>运行套件</button>
-      </div></div>
       <Notice text={notice.text} error={notice.error} />
       {!environment?.authorized && <Notice text="运行前请在项目设置里确认测试环境。" />}
       <fieldset className="domain-fields" disabled={busy || !catalog}>
@@ -153,5 +143,16 @@ export function Suites({ projectId, environment, suiteId, openRun }: {
         {!!item.scenario_ids.length && <label className="checkbox-label"><input type="checkbox" checked={recordVideo}
           onChange={event => setRecordVideo(event.target.checked)} />失败时保留 Web 视频</label>}
       </fieldset>
+      <div className="modal-form-footer">
+        <button type="button" className="button quiet" disabled={busy} onClick={() => void perform(closeEditor)}>返回列表</button>
+        {!!item.id && <button type="button" className="button quiet" disabled={busy} onClick={() => void perform(async () => {
+          if (!(await host.confirm('删除该套件？历史执行记录会保留。'))) return
+          await api(path + '/' + item.id + '/delete', { confirmed: true })
+          setItem(blank); setDirty(false); setEditing(false); setCatalog(await api<Catalog>(path))
+          setNotice({ text: '已删除测试套件。', error: false })
+        })}>删除套件</button>}
+        <button className="button secondary" disabled={busy || !catalog || !item.name.trim() || !(item.api_ids.length + item.scenario_ids.length)}>保存套件</button>
+        <button type="button" className="button primary" disabled={busy || dirty || !item.id || !environment?.authorized} onClick={run}>运行套件</button>
+      </div>
     </form></Modal>}</>
 }

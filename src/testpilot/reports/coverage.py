@@ -13,6 +13,39 @@ def _text(item, label, *, required=True, limit=200) -> str:
     return item.strip()
 
 
+_ATTACHMENT_TYPES = {"image/png", "image/jpeg", "image/gif", "image/webp"}
+_ATTACHMENT_NAME = re.compile(r"[0-9a-f]{32}\.(?:png|jpg|gif|webp)")
+_ATTACHMENT_LIMIT = 2 * 1024 * 1024
+DEFECT_KINDS = ("接口", "UI", "性能", "无障碍", "兼容性", "视觉", "数据", "工业", "混编", "套件", "故障", "可靠性", "功能")
+
+
+def _attachments(items) -> list[dict]:
+    """缺陷图片附件只保存元数据，文件本体由附件接口落盘。"""
+    if items in (None, ""):
+        return []
+    if not isinstance(items, list) or len(items) > 8:
+        raise ValueError("每条记录最多附加 8 张图片。")
+    rows, seen = [], set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("附件必须是对象。")
+        identifier = item.get("id")
+        if not isinstance(identifier, str) or not _ATTACHMENT_NAME.fullmatch(identifier):
+            raise ValueError("附件标识无效，请重新上传。")
+        if identifier in seen:
+            continue
+        seen.add(identifier)
+        kind = item.get("type")
+        if kind not in _ATTACHMENT_TYPES:
+            raise ValueError("附件仅支持 PNG、JPEG、GIF 或 WebP 图片。")
+        size = item.get("size")
+        if type(size) is not int or not 0 < size <= _ATTACHMENT_LIMIT:
+            raise ValueError("附件大小超出限制。")
+        rows.append({"id": identifier, "name": _text(item.get("name", ""), "附件名称", required=False, limit=120),
+                     "type": kind, "size": size})
+    return rows
+
+
 def _metric(covered: int, total: int) -> dict:
     return {"covered": covered, "total": total, "percent": round(covered * 100 / total, 2) if total else None}
 
@@ -80,6 +113,12 @@ def _catalog_entries(items, kind, cases) -> list:
             for field, label, limit in (("description", "正文", 30_000), ("source", "来源文件", 240)):
                 if field in item:
                     row[field] = _text(item[field], label, limit=limit, required=False)
+            row["attachments"] = _attachments(item.get("attachments"))
+            if kind == "defects":
+                label = item.get("kind", "功能")
+                if not isinstance(label, str) or label not in DEFECT_KINDS:
+                    raise ValueError(f"{key} 的缺陷类型无效。")
+                row["kind"] = label
         rows.append(row)
     return rows
 

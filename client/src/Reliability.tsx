@@ -57,8 +57,6 @@ export function Reliability({ page, projectId, environment, openRun }: {
     <form className="panel" onSubmit={event => void submit(event)}>
       <div className="panel-heading"><div>
         <p className="subtle">{fault ? '故障限于本次 UI 用例的浏览器，从首次命中指定 GET 请求开始计时。' : '定时读取健康接口，记录异常时间和可观测到的恢复耗时。'}</p></div>
-        <button className="button primary" disabled={busy || !environment?.authorized || !target.trim() || (fault && !scenario)}>
-          {fault ? '运行故障演练' : '开始健康探测'}</button>
       </div>
       <Notice text={error} error />
       <fieldset className="domain-fields" disabled={busy}>
@@ -88,6 +86,9 @@ export function Reliability({ page, projectId, environment, openRun }: {
         </div>
         {!fault && mode === 'recovery' && <p className="subtle">检测到请求先失败再恢复到 HTTP 2xx 时完成。结果精度取决于采样间隔。</p>}
       </fieldset>
+      <div className="modal-form-footer"><button type="button" className="button secondary" disabled={busy} onClick={() => { setAdding(false); setError('') }}>取消</button>
+        <button className="button primary" disabled={busy || !environment?.authorized || !target.trim() || (fault && !scenario)}>
+          {fault ? '运行故障演练' : '开始健康探测'}</button></div>
     </form></Modal>}
     <section className="panel">
       <div className="panel-heading"><h3>执行记录</h3>

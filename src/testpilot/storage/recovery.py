@@ -12,7 +12,7 @@ from zipfile import BadZipFile, ZIP_DEFLATED, ZipFile
 
 MAX_ARCHIVE = 64 * 1024 * 1024
 MAX_EXPANDED = 256 * 1024 * 1024
-ATTACHMENTS = {"reports", "visual-baselines"}
+ATTACHMENTS = {"reports", "visual-baselines", "attachments"}
 
 
 def write_backup(db, archive):

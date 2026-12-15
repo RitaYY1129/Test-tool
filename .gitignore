@@ -1,28 +1,63 @@
+# ---- Python 虚拟环境 ----
 .venv/
 .venv-1/
+*.egg-info/
+src/*.egg-info/
+
+# ---- Python 编译与缓存 ----
 __pycache__/
 *.py[cod]
+*.egg
+.ruff_cache/
+.mypy_cache/
 .pytest_cache/
+
+# ---- 测试临时工作区 ----
 .pytest-tmp/
 .pytest-*/
+reports/
+/testpilot.db
+
+# ---- UI / 浏览器自动化产物 ----
+.ui-artifacts/
 .playwright-mcp/
+.playwright-browsers/
+
+# ---- 构建与打包输出 ----
 dist/
 build/
-*.db
-*.log
-src/*.egg-info/
-/reports/
-config/master.key
 build-windows/
 build-pyinstaller/
 release/
 release-ui-import/
-*.spec
+/release-react/
 src/testpilot/deployment/
 src/testpilot/*.dist/
-.ui-artifacts/
-.playwright-browsers/
+*.spec
+
+# ---- 运行时数据与本地工具 ----
 /.local-tools/
-node_modules/
-/release-react/
 /.testpilot-dev/
+node_modules/
+*.db
+*.log
+
+# ---- 密钥与凭证 ----
+config/master.key
+
+# ---- AI 助手工作区数据（仅本地，不入库）----
+.workbuddy/
+.workbuddy-ai/
+
+# ---- 一次性输出与历史残骸 ----
+process_flow_result.json
+*.patch
+client.zip
+
+# ---- 操作系统 / 编辑器杂项 ----
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.swp
+*~

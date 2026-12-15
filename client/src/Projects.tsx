@@ -18,7 +18,7 @@ export function Projects({ projects, current, open, onRename, onDelete, create, 
   const option = matching[active]
   function choose(id: number) { setExpanded(false); open(id) }
   return <div className="request-content project-center">
-    <section className="panel">
+    <section className="panel project-center-panel">
       <div className="panel-heading workspace-list-toolbar"><div><h3>项目列表</h3><span className="subtle">{projects.length} 个项目</span></div><div className="actions">
       {!!projects.length && <div className="project-combobox">
         <div className="search"><Icon name="search" size={16} />
@@ -101,7 +101,7 @@ function ProjectChange({ project, environment, environments, deleting, close, on
     try {
       const path = '/projects/' + project.id
       if (deleting) {
-        await api(path + '/delete', { name })
+        await api(path + '/delete', { name: project.name })
         onDelete(project.id)
       } else onRename(await api<Project>(path + '/project-settings', {
         name, ...(envChanged ? { environment: { name: environment?.name, base_url: address, ui_base_url: uiAddress, authorized } } : {}),
@@ -114,8 +114,8 @@ function ProjectChange({ project, environment, environments, deleting, close, on
 
   return <Modal title={deleting ? '删除项目' : '编辑项目'} close={close} busy={busy}>
     <form className="environment-form" onSubmit={event => void rename(event)}>
-      {deleting && <p>删除「{project.name}」会移除其环境、用例、版本和执行记录。请输入项目名称确认。</p>}
-      <label className="field">{deleting ? '确认项目名称' : '项目名称'}<input autoFocus required maxLength={120} value={name} onChange={event => setName(event.target.value)} /></label>
+      {deleting && <p>删除「{project.name}」会移除其环境、用例、版本和执行记录。</p>}
+      {!deleting && <label className="field">项目名称<input autoFocus required maxLength={120} value={name} onChange={event => setName(event.target.value)} /></label>}
       {!deleting && <>
         <h3>运行环境</h3>
         <div className="new-project-environment">
@@ -142,7 +142,7 @@ function ProjectChange({ project, environment, environments, deleting, close, on
       </>}
       <Notice text={notice.text} error={notice.error} />
       <div className="modal-form-footer"><button type="button" className="button secondary" disabled={busy} onClick={close}>取消</button>
-        <button className={'button ' + (deleting ? 'danger' : 'primary')} disabled={busy || !name.trim() || (deleting ? name.trim() !== project.name : !dirty)}>{deleting ? '确认删除' : '保存项目'}</button></div>
+        <button className={'button ' + (deleting ? 'danger' : 'primary')} disabled={busy || (!deleting && (!name.trim() || !dirty))}>{deleting ? '确认删除' : '保存项目'}</button></div>
     </form>
   </Modal>
 }

@@ -1,10 +1,12 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import { Modal } from './Modal'
 import { api, errorMessage, pretty, type Assertion, type Request } from './api'
-import { Empty, Icon, JsonInput, Notice, useEditorFocus } from './components'
+import { Empty, Icon, JsonInput, Notice, Pager, useEditorFocus } from './components'
 import { useUnsavedChanges } from './unsaved'
 
 const typeLabels = { api: '接口', web: 'UI', mixed: '混编', legacy: '旧版 UI', erp: '数据', performance: '性能', industrial: '联锁仿真' }
+// 统一用例库里接口用例动辄上千条，把混编/UI/数据等场景用例排在前面，避免混编用例被挤到末页。
+const typeOrder: Record<keyof typeof typeLabels, number> = { mixed: 0, web: 1, erp: 2, performance: 3, industrial: 4, legacy: 5, api: 6 }
 type CatalogItem = { id: number | string; name: string; type: keyof typeof typeLabels; detail?: string; status?: string; legacy_project?: string }
 const review = { draft: '待审核', confirmed: '已确认', archived: '已归档' }
 
@@ -16,6 +18,7 @@ export function CaseCatalog({ projectId, uiOnly = false, workbench = false }: { 
   const [error, setError] = useState('')
   const params = '?project=' + projectId
   const source = catalog?.filter(item => !uiOnly || item.type === 'web' || item.type === 'legacy')
+    .sort((left, right) => typeOrder[left.type] - typeOrder[right.type])
   const matching = source?.filter(item => (!type || item.type === type) &&
     [item.name, item.detail].join(' ').toLowerCase().includes(query.trim().toLowerCase())) ?? []
   const pageSize = 20
@@ -51,27 +54,26 @@ export function CaseCatalog({ projectId, uiOnly = false, workbench = false }: { 
 
   return <section className="panel">
     <div className="panel-heading"><div><h3>用例列表</h3><span className="subtle">{source ? matching.length + ' 条用例' : ''}</span></div>
-      <a className="button primary" href={'#' + (uiOnly ? 'ui-case-edit' : 'scenario-edit') + params}>
+      <div className="heading-filters">
+        <label className="search"><Icon name="search" size={16} /><input aria-label="搜索用例库" placeholder="搜索用例名称或路径"
+          value={query} onChange={event => { setQuery(event.target.value); setPage(0) }} /></label>
+        <select aria-label="用例类型" value={type} onChange={event => { setType(event.target.value); setPage(0) }}>
+          <option value="">全部类型</option>{Object.entries(typeLabels).filter(([value]) => !uiOnly || ['web', 'legacy'].includes(value))
+            .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+        </select>
+      </div>
+      <div className="actions"><a className="button primary" href={'#' + (uiOnly ? 'ui-case-edit' : 'scenario-edit') + params}>
         <Icon name="plus" size={16} />{uiOnly ? '新建 UI 用例' : '新建混编用例'}</a></div>
-    <div className="list-filters">
-      <label className="search"><Icon name="search" size={16} /><input aria-label="搜索用例库" placeholder="搜索用例名称或路径"
-        value={query} onChange={event => { setQuery(event.target.value); setPage(0) }} /></label>
-      <select aria-label="用例类型" value={type} onChange={event => { setType(event.target.value); setPage(0) }}>
-        <option value="">全部类型</option>{Object.entries(typeLabels).filter(([value]) => !uiOnly || ['web', 'legacy'].includes(value))
-          .map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-      </select>
     </div>
     <Notice text={error} error />
     {matching.length ? <div className="table-scroll"><table><thead><tr><th>用例</th><th>类型</th><th>接口 / 步骤</th><th>审核状态</th><th>操作</th></tr></thead>
       <tbody>{matching.slice(page * pageSize, (page + 1) * pageSize).map(item => <tr key={editor(item)}>
         <td><a className="table-link" href={editor(item)}>{item.name}</a></td><td>{typeLabels[item.type]}</td>
         <td>{item.detail || '—'}</td><td>{item.status ? review[item.status as keyof typeof review] ?? item.status : '—'}</td>
-        <td><a className="button quiet" href={editor(item)}>{item.type === 'legacy' ? '载入草稿' : '编辑用例'}</a></td>
+        <td><div className="actions"><a className="button quiet" href={editor(item)}>{item.type === 'legacy' ? '载入草稿' : '编辑用例'}</a>
+          {uiOnly && item.type === 'web' && <a className="button quiet" href={'#ui-case-edit' + params + '&case=' + item.id + '&view=settings'}>采集基线</a>}</div></td>
       </tr>)}</tbody></table></div> : <Empty title={error ? '无法读取用例' : catalog ? '没有匹配的用例' : '正在加载用例…'} />}
-    {matching.length > pageSize && <div className="pagination"><span>第 {page + 1} 页</span><div className="actions">
-      <button className="button secondary" disabled={!page} onClick={() => setPage(page - 1)}>上一页</button>
-      <button className="button secondary" disabled={(page + 1) * pageSize >= matching.length} onClick={() => setPage(page + 1)}>下一页</button>
-    </div></div>}
+    {matching.length > pageSize && <Pager page={page} pageSize={pageSize} total={matching.length} onChange={setPage} />}
   </section>
 }
 
@@ -133,10 +135,6 @@ export function ApiCaseEditor({ projectId, caseId, onTitle, close }: { projectId
   }
 
   return <Modal title={caseId ? '编辑接口用例' : '新建接口用例'} close={close} busy={busy} wide><form className="panel asset-editor" onSubmit={event => void save(event)}>
-    <div className="panel-heading"><h3>请求编辑</h3><div className="actions">
-      <a className="button secondary" href={'#cases?project=' + projectId}>返回接口用例</a>
-      <button className="button primary" disabled={loading || busy || !draft.name.trim()}>保存用例</button>
-    </div></div>
     <Notice text={error} error /><Notice text={notice} />
     {loading ? <Empty title={error ? '无法加载用例' : '正在加载用例…'} /> : <fieldset className="domain-fields" disabled={busy}>
       <label className="field">用例名称<input ref={nameInput} required maxLength={120} value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
@@ -152,5 +150,9 @@ export function ApiCaseEditor({ projectId, caseId, onTitle, close }: { projectId
       {requestFields.map(([key, label]) => <JsonInput key={key} label={label} value={jsonFields[key]} onChange={value => setJsonFields({ ...jsonFields, [key]: value })} />)}
       <h3>断言</h3><JsonInput label="断言 JSON" value={jsonFields.assertions} onChange={value => setJsonFields({ ...jsonFields, assertions: value })} />
     </fieldset>}
+    <div className="modal-form-footer">
+      <a className="button secondary" href={'#cases?project=' + projectId}>返回接口用例</a>
+      <button className="button primary" disabled={loading || busy || !draft.name.trim()}>保存用例</button>
+    </div>
   </form></Modal>
 }

@@ -1,21 +1,22 @@
 # TestPilot AI
 
-第一阶段桌面版本：双路线接口导入、资料完整度、测试计划、结构化用例、
-人工确认、确定性执行、证据记录和独立报告。
+本地优先的接口测试、UI 自动化与质量工程桌面工作台。当前交付形态为
+**React + Electron 桌面端 + 本地 Python 执行服务**：双路线接口导入、资料完整度、
+测试计划、结构化用例、人工确认、确定性执行、证据记录和独立报告。
 
-## React 浏览器版和 Electron 桌面版
+## Electron 桌面端与 Web 工作台
 
-两端共用 `client/dist` 和本机 Python 服务。项目、环境、接口、用例和报告继续使用已有的
+桌面端与浏览器工作台共用 `client/dist` 和本机 Python 服务。项目、环境、接口、用例和报告默认使用
 `%LOCALAPPDATA%\TestPilotAI\testpilot.db`。首次验收可以用 `--db` 指向独立数据库。
 
 ```powershell
-python -m pip install -e .
+python -m pip install -e ".[dev]"
 npm --prefix client ci
 npm --prefix client run build
 python -m testpilot.web --port 8765
 ```
 
-在浏览器打开 `http://127.0.0.1:8765`。如果要启动 Electron 开发版，运行
+在浏览器打开 `http://127.0.0.1:8765`。如果要启动 Electron 桌面端，运行
 `npm --prefix client run desktop`。Electron 会自己启动和关闭本地 Python 服务，可用
 `TESTPILOT_PYTHON` 指定 Python 路径，或用 `TESTPILOT_DB` 指定独立数据库。
 
@@ -23,34 +24,21 @@ python -m testpilot.web --port 8765
 
 Windows x64 包用 `scripts/build_client_windows.ps1` 构建。构建环境需已安装 npm 依赖及 Python
 的 PyInstaller。产物默认位于 `release-react/TestPilotAI-win32-x64`，其中
-`TestPilotAI.exe` 和同目录资源应一起保留。
+`TestPilotAI.exe` 和同目录资源应一起保留。旧的 PySide6/Qt 桌面端已移除，构建与验收均以
+Electron/React 桌面端为准。
 
-本次迁移覆盖工作台、OpenAPI 导入、环境、接口调试、用例库和接口运行记录。
-业务流程配置、UI 自动化工作台、AI 协作、外部 Runner 和其他资料导入方式仍可在原桌面版使用。
-
-## 原 Qt 桌面版
+### 本地测试与 CI
 
 ```powershell
-py -m venv .venv
-.\.venv\Scripts\Activate.ps1
-pip install -e ".[desktop,dev]"
-testpilot-ai
+npm --prefix client run build
+python -m playwright install chromium
+python -m pip install -e ".[dev,ui]"
+pytest -q
 ```
 
-桌面版依赖 PySide6，请使用 Python 3.12 或 3.13；当前 Python 3.14 可用于无界面 CLI、定时任务和 CI/CD，但不能安装桌面 UI 依赖。
-
-也可以执行：
-
-```powershell
-$env:PYTHONPATH="src"
-python -m testpilot.main
-```
-
-数据默认保存在 `%LOCALAPPDATA%\TestPilotAI\testpilot.db`。运行测试：
-
-```powershell
-pytest
-```
+GitHub Actions 会安装 Node/Python、构建 `client/dist`、安装 Chromium 并运行 pytest。
+端到端用例位于 `tests/test_platform_ui_e2e.py`，质量门禁、无障碍与移动端检查使用同一套
+React 构建产物和真实本地引擎。
 
 ## 自动化交付闭环
 
@@ -127,26 +115,6 @@ testpilot-run --db .\data\testpilot.db runner-run-list --project 1
 - 源码方法/事务/SQL 写入证据、运行时 Trace、A/B 差异报告和脱敏可重放测试包
 - SQLite schema 观测及可选 PostgreSQL/MySQL DB-API 适配器（需项目自行安装驱动）
 
-详细能力边界与验收状态见 [第一阶段验收清单](docs/phase1-acceptance.md)，操作流程见
+详细能力边界与验收状态见 [第一阶段验收清单](docs/reports/phase1-acceptance.md)，操作流程见
 [使用说明](docs/user-guide.md)，当前项目规划基线见
-[V4.0 落地规划](docs/project-plan-v4.0.md)。
-
-## Windows 构建
-
-在安装依赖并确认桌面程序可运行后执行：
-
-```powershell
-.\scripts\build_windows.ps1
-```
-
-脚本使用 PyInstaller one-folder 模式构建不要求用户预装 Python 的目录版程序。
-本次已生成并启动验证 `release/TestPilotAI/TestPilotAI.exe`。
-## 三种 AI 接入方式
-
-- **Codex · ChatGPT 登录**：在“AI 与 Codex”页面检测或安装官方 Codex CLI，
-  使用 ChatGPT 完成登录，选择源码目录后生成用例。TestPilot 不读取或保存登录凭证。
-- **兼容 API**：配置 OpenAI 兼容的 Base URL、模型和 API Token。Token 使用本机密钥加密。
-- **本地 Ollama**：启动 Ollama，填写本地地址和模型名称，无需 API Token。
-
-三种方式生成的内容都会经过 JSON Schema 校验，并以草稿状态进入 TestPilot，
-需要人工确认后才能执行。Codex 模式使用只读沙箱，不修改导入的源码项目。
+[V4.0 落地规划](docs/project-plan-v4.0.md)。完整文档索引见 [docs/README.md](docs/README.md)。

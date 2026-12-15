@@ -1,4 +1,4 @@
-import { useEffect, useId, useRef, useState, type ReactNode } from 'react'
+import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import type { Check } from './api'
 import { methodColor, pretty } from './api'
 
@@ -25,6 +25,7 @@ export function Icon({ name, size = 18 }: { name: string; size?: number }) {
     upload: <><path d="M12 16V4m-4 4 4-4 4 4M5 16v4h14v-4" /></>,
     play: <path d="m8 5 11 7-11 7V5Z" />,
     chevron: <path d="m9 6 6 6-6 6" />,
+    'chevron-down': <path d="m6 9 6 6 6-6" />,
     folder: <path d="M3 7h7l2 2h9v10H3z" />,
     copy: <><rect x="8" y="8" width="12" height="12" rx="2" /><path d="M16 8V4H4v12h4" /></>,
     browser: <><rect x="3" y="4" width="18" height="16" rx="2" /><path d="M3 9h18M7 6.5h1m2 0h1" /></>,
@@ -45,11 +46,71 @@ export function ViewTabs({ label, selected, options }: {
   </nav>
 }
 
+const MoreMenuClose = createContext<() => void>(() => {})
+
+/** 次要操作收进「更多」下拉，页面只留必要按钮；点击外部或 Esc 收起。
+ *  菜单用 fixed 定位，避免被表格横向滚动容器裁切。 */
+export function MoreMenu({ label = '更多', variant = 'secondary', disabled = false, children }: {
+  label?: string; variant?: 'secondary' | 'quiet'; disabled?: boolean; children: ReactNode
+}) {
+  const [open, setOpen] = useState(false)
+  const shell = useRef<HTMLDivElement>(null)
+  const list = useRef<HTMLDivElement>(null)
+
+  function place() {
+    const trigger = shell.current
+    const box = list.current
+    if (!trigger || !box) return
+    const rect = trigger.getBoundingClientRect()
+    const width = box.offsetWidth
+    const height = box.offsetHeight
+    const left = Math.max(8, Math.min(window.innerWidth - width - 8, rect.right - width))
+    const below = rect.bottom + 5
+    box.style.left = left + 'px'
+    box.style.top = (below + height > window.innerHeight - 8 ? Math.max(8, rect.top - height - 5) : below) + 'px'
+  }
+
+  useLayoutEffect(() => { if (open) place() }, [open])
+  useEffect(() => {
+    if (!open) return
+    function dismiss(event: MouseEvent) {
+      if (event.target instanceof Node && !shell.current?.contains(event.target)) setOpen(false)
+    }
+    function escape(event: KeyboardEvent) { if (event.key === 'Escape') setOpen(false) }
+    const reposition = () => place()
+    document.addEventListener('mousedown', dismiss)
+    document.addEventListener('keydown', escape)
+    window.addEventListener('scroll', reposition, true)
+    window.addEventListener('resize', reposition)
+    return () => {
+      document.removeEventListener('mousedown', dismiss)
+      document.removeEventListener('keydown', escape)
+      window.removeEventListener('scroll', reposition, true)
+      window.removeEventListener('resize', reposition)
+    }
+  }, [open])
+  return <div className="more-menu" ref={shell}>
+    <button type="button" className={'button ' + variant + ' more-menu-trigger'} aria-haspopup="menu" aria-expanded={open}
+      disabled={disabled} onClick={() => setOpen(value => !value)}>{label}<Icon name="chevron-down" size={12} /></button>
+    {open && <div className="more-menu-list" role="menu" ref={list}>
+      <MoreMenuClose.Provider value={() => setOpen(false)}>{children}</MoreMenuClose.Provider>
+    </div>}
+  </div>
+}
+
+export function MoreItem({ children, onSelect, danger = false, disabled = false }: {
+  children: ReactNode; onSelect: () => void; danger?: boolean; disabled?: boolean
+}) {
+  const close = useContext(MoreMenuClose)
+  return <button type="button" role="menuitem" disabled={disabled} className={'more-menu-item' + (danger ? ' danger-text' : '')}
+    onClick={() => { close(); onSelect() }}>{children}</button>
+}
+
 export function Empty({ title, children }: { title: string; children?: ReactNode }) {
   return <div className="empty"><span className="empty-icon"><Icon name="folder" size={23} /></span><strong>{title}</strong>{children && <p>{children}</p>}</div>
 }
 
-export function AssetTable({ heading, createLabel, rows, total, loading, busy, empty, search, statusColumn = false, onCreate, onOpen, children }: {
+export function AssetTable({ heading, createLabel, rows, total, loading, busy, empty, search, statusColumn = false, toolbar, onCreate, onOpen, children }: {
   heading: string
   createLabel: string
   rows: { id: number; name: string; detail: string; status?: string }[]
@@ -58,12 +119,14 @@ export function AssetTable({ heading, createLabel, rows, total, loading, busy, e
   busy: boolean
   empty: string
   statusColumn?: boolean
+  toolbar?: ReactNode
   search?: { label: string; placeholder: string; value: string; update: (value: string) => void }
   onCreate: () => void
   onOpen: (id: number) => void
   children?: ReactNode
 }) {
   return <section className="panel asset-catalog">
+    {toolbar && <div className="panel-tabbar">{toolbar}</div>}
     <div className="panel-heading asset-toolbar">
       <div className="asset-heading"><h3>{heading}</h3>{!loading && <span className="subtle">{total} 条</span>}</div>
       <div className="actions">
@@ -91,6 +154,35 @@ export function AssetTable({ heading, createLabel, rows, total, loading, busy, e
       </table>
     </div>
   </section>
+}
+
+/** 通用分页：除上一页/下一页外，允许直接输入页码跳转。 */
+export function Pager({ page, pageSize, total, onChange, children }: {
+  page: number; pageSize: number; total: number; onChange: (page: number) => void; children?: ReactNode
+}) {
+  const pages = Math.max(1, Math.ceil(total / pageSize))
+  const [input, setInput] = useState(String(page + 1))
+  useEffect(() => setInput(String(page + 1)), [page])
+  function go(value: number) {
+    const target = Math.min(pages, Math.max(1, value))
+    setInput(String(target))
+    if (target !== page + 1) onChange(target - 1)
+  }
+  function commit() {
+    const parsed = Number(input)
+    go(Number.isFinite(parsed) ? Math.trunc(parsed) : page + 1)
+  }
+  return <div className="pagination">
+    {children}
+    <div className="actions">
+      <button type="button" className="button secondary" disabled={page <= 0} onClick={() => go(page)}>上一页</button>
+      <input className="page-input" type="number" min={1} max={pages} aria-label="页码" value={input}
+        onChange={event => setInput(event.target.value)} onBlur={commit}
+        onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); commit() } }} />
+      <span className="subtle">/ {pages}</span>
+      <button type="button" className="button secondary" disabled={(page + 1) * pageSize >= total} onClick={() => go(page + 2)}>下一页</button>
+    </div>
+  </div>
 }
 
 export function Notice({ text, error = false }: { text: string; error?: boolean }) {

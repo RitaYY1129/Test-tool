@@ -1,18 +1,19 @@
-import { useEffect, useState, type FormEvent } from 'react'
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react'
 import { api, errorMessage, type Environment } from './api'
 import { Empty, Notice } from './components'
 import { Modal } from './Modal'
 import { host } from './host'
+import { resultStatus, statusLabels } from './status'
 
 type Schedule = { id: number; suite: string; environment: string; interval_minutes: number; enabled: number;
   next_run_at: string; last_run_id?: number; last_status?: string; last_error?: string }
-const states: Record<string, string> = { completed: '已完成', failed: '失败', running: '执行中' }
+const stateLabel = (value?: string) => value ? statusLabels[resultStatus(value)] : '查看记录'
 
 function date(value: string) {
   return new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value.replace(' ', 'T') + 'Z'))
 }
 
-export function SuiteSchedules({ projectId, environments }: { projectId: number; environments: Environment[] }) {
+export function SuiteSchedules({ projectId, environments, toolbar }: { projectId: number; environments: Environment[]; toolbar?: ReactNode }) {
   const root = '/projects/' + projectId
   const [rows, setRows] = useState<Schedule[]>()
   const [suites, setSuites] = useState<{ id: number; name: string }[]>([])
@@ -54,6 +55,7 @@ export function SuiteSchedules({ projectId, environments }: { projectId: number;
   }
 
   return <section className="panel">
+    {toolbar && <div className="panel-tabbar">{toolbar}</div>}
     <div className="panel-heading"><div><h3>套件定时执行</h3><span className="subtle">本地引擎运行时触发，套件不得包含写入操作。</span></div>
       <button className="button primary" disabled={busy} onClick={() => { setError(''); setAdding(true) }}>新增定时任务</button></div>
     {!adding && <Notice text={error} error />}<Notice text={notice} />
@@ -74,7 +76,7 @@ export function SuiteSchedules({ projectId, environments }: { projectId: number;
       <tbody>{rows.map(row => <tr key={row.id}><td>{row.suite}</td><td>{row.environment} / {row.interval_minutes} 分钟</td>
         <td>{row.enabled ? date(row.next_run_at) : '已暂停'}</td>
         <td>{row.last_error || (row.last_run_id ? <a className="table-link" href={'#runs?project=' + projectId + '&run=' + row.last_run_id}>
-          {states[row.last_status ?? ''] ?? '查看记录'} #{row.last_run_id}</a> : '—')}</td>
+          {stateLabel(row.last_status)} #{row.last_run_id}</a> : '—')}</td>
         <td><button type="button" className="button secondary" disabled={busy} onClick={() => void toggle(row)}>{row.enabled ? '暂停' : '启用'}</button></td>
       </tr>)}</tbody>
     </table></div> : <Empty title={error ? '无法读取定时任务' : rows ? '暂无定时任务' : '正在加载定时任务…'} />}

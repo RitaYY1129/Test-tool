@@ -86,14 +86,18 @@ export function BrowserEvidence({ projectId, view, environment }: { projectId: n
 
   if (view === 'visual-baselines') return <section className="panel">
     <div className="panel-heading"><div><h3>项目基线</h3><span className="subtle">{baselines?.length ?? 0} 张</span></div>
-      <a className="button secondary" href={'#visual-review?project=' + projectId}>查看差异审核</a></div>
+      <div className="actions">
+        <a className="button secondary" href={'#web?project=' + projectId}>去 UI 用例采集</a>
+        <a className="button secondary" href={'#visual-review?project=' + projectId}>查看差异审核</a>
+      </div></div>
     <Notice text={error} error />
     {baselines?.length ? <div className="table-scroll"><table><thead><tr><th>基线标识</th><th>用例</th><th>浏览器与视口</th><th>历史版本</th></tr></thead>
       <tbody>{baselines.map(item => <tr key={[item.case_id, item.key, labelForTarget(item.target)].join(':')}>
-        <td className="mono">{item.key}</td><td><a className="table-link" href={'#scenarios?project=' + projectId}>{item.case}</a></td>
+        <td className="mono">{item.key}</td><td><a className="table-link" href={'#ui-case-edit?project=' + projectId + '&case=' + item.case_id}>{item.case}</a></td>
         <td>{labelForTarget(item.target)}</td><td>{item.versions}</td>
       </tr>)}</tbody></table></div> : <Empty title={error ? '无法加载视觉基线' : baselines ? '当前项目没有视觉基线' : '正在加载视觉基线…'}>
-        {baselines && <a className="table-link" href={'#web?project=' + projectId}>去 UI 用例采集基线</a>}
+        {baselines && <>基线来自 UI 用例的「比较截图」步骤：打开用例 → 运行设置 → 勾选「采集视觉基线」后运行一次。<br />
+          <a className="table-link" href={'#web?project=' + projectId}>去 UI 用例列表</a></>}
       </Empty>}
   </section>
 
